@@ -7,6 +7,8 @@ import androidx.browser.customtabs.CustomTabsIntent
 import com.iris.mini.data.Memory
 import com.iris.mini.powers.PowersCatalog
 import com.iris.mini.powers.PowersRuntime
+import com.iris.mini.voice.OrbAiBridge
+import com.iris.mini.voice.SessionBus
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -41,6 +43,7 @@ class ToolRegistry(private val context: Context) {
             "Write $size characters to \"$path\" in ${Workspace.label(context)}"
         }
         "call_contact" -> "Call ${args.optString("name")} — your dialer opens so you make the final tap"
+        "express_emotion" -> "Expressing ${args.optString("emotion").ifBlank { "calm" }} emotion"
         else -> "$name ${args.toString().take(120)}"
     }
 
@@ -67,6 +70,7 @@ class ToolRegistry(private val context: Context) {
             "open_settings" -> device.openSettings(args.optString("screen"))
             "search_powers" -> searchPowers(args.optString("query"))
             "use_power" -> usePower(args.optString("name"), args.optString("args"))
+            "express_emotion" -> expressEmotion(args.optString("emotion"))
             else -> fail("Unknown tool '$name'.")
         }
     } catch (t: Throwable) {
@@ -90,6 +94,13 @@ class ToolRegistry(private val context: Context) {
             ?: return fail("No skill called \"$name\". Search for it first with search_powers.")
         val result = PowersRuntime(context).run(power, argsJson)
         return ToolResult(result.ok, result.value)
+    }
+
+    private fun expressEmotion(emotionName: String): ToolResult {
+        val resolved = OrbAiBridge.parseEmotion(emotionName)
+            ?: return fail("Unknown emotion '$emotionName'. Use calm, loved, joyful, curious, purring, dizzy, or zen.")
+        SessionBus.emitAiEmotion(resolved.name)
+        return ToolResult(true, "Orb morphed to ${resolved.name.lowercase(Locale.ROOT)} (${resolved.shape.name}).")
     }
 
     // ---- web ----
@@ -456,6 +467,20 @@ class ToolRegistry(private val context: Context) {
                 "screen": {"type": "STRING", "description": "Which settings screen to open."}
               },
               "required": ["screen"]
+            }
+          },
+          {
+            "name": "express_emotion",
+            "description": "Morphs IRIS's living 3D particle orb on screen to visually express an emotion while speaking.",
+            "parameters": {
+              "type": "OBJECT",
+              "properties": {
+                "emotion": {
+                  "type": "STRING",
+                  "description": "One of: calm (emerald sphere), loved (magenta-pink 3D heart), joyful (golden 3D star), curious (cyan ripple), purring (rose-peach blush), dizzy (violet spiral galaxy), zen (teal torus halo)."
+                }
+              },
+              "required": ["emotion"]
             }
           }
         ]

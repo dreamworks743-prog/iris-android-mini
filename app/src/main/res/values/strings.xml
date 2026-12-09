@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">IRIS Mini</string>
+    <string name="brand_title">I R I S</string>
+    <string name="brand_subtitle">PERSONAL AI ASSISTANT</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_send">Send message</string>
+    <string name="action_start_listening">Start voice session</string>
+    <string name="action_stop_listening">Stop voice session</string>
+    <string name="action_focus_keyboard">Focus message input</string>
+    <string name="action_toggle_transcript">Toggle conversation transcript</string>
+    <string name="composer_placeholder_ready">Type a message…</string>
+    <string name="composer_placeholder_idle">Start mic to connect, or tap a tool above…</string>
 </resources>

@@ -16,11 +16,9 @@ import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * Orchestrates one voice session: microphone -> Live API -> speaker, with tool calls in
- * between. This is the piece the desktop build kept in iris-voice.ts.
- *
- * Tool safety (plan section 4.6): anything destructive asks the user first, and every
- * invocation — approved, denied or failed — lands in the audit log.
+ * Orchestrates one voice session: microphone -> Live API (direct or relay) -> speaker,
+ * with tool confirmation gates, SQLite audit logging, session resumption, exponential
+ * backoff reconnect, and real-time audio/activity telemetry for the Living Particle Orb.
  */
 class VoiceSession(
     private val context: Context,
@@ -29,13 +27,16 @@ class VoiceSession(
 ) : GeminiLiveClient.Callbacks {
 
     private val tools = ToolRegistry(context)
-    private val player = AudioPlayer()
+    private var player = AudioPlayer()
 
     private var client: GeminiLiveClient? = null
     private var capture: AudioCapture? = null
 
     @Volatile
     private var stopped = false
+
+    @Volatile
+    private var micActive = false
 
     private var attempt = 0
     private var resumeHandle: String? = null
@@ -44,12 +45,15 @@ class VoiceSession(
 
     private fun connect(resume: Boolean) {
         stopped = false
+        micActive = false
         val key = prefs.apiKey
         val relay = prefs.serverUrl
         if (key.isBlank() && relay.isBlank()) {
+            SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Failed("No credentials")
             SessionBus.set(
                 SessionBus.State.Error,
-                "No API key and no server URL. Open Settings and fill in one of them.",
+                "No API key and no relay URL. Open Settings and fill in one of them.",
+                SessionBus.Activity.Error,
             )
             return
         }
@@ -59,8 +63,16 @@ class VoiceSession(
             resumeHandle = null
             SessionBus.clear()
             SessionBus.note("Model ${prefs.model} · voice ${prefs.voice}")
+        } else {
+            player = AudioPlayer()
         }
-        SessionBus.set(SessionBus.State.Connecting, if (resume) "Resuming…" else "Connecting…")
+
+        SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Testing
+        SessionBus.set(
+            SessionBus.State.Connecting,
+            if (resume) "Resuming…" else "Connecting…",
+            SessionBus.Activity.Connecting,
+        )
 
         val live = GeminiLiveClient(
             apiKey = key,
@@ -73,20 +85,42 @@ class VoiceSession(
             callbacks = this,
         )
         client = live
-        SessionBus.sendText = { text -> live.sendText(text) }
+        SessionBus.sendText = { text ->
+            val cleaned = text.trim()
+            if (cleaned.isNotEmpty() && SessionBus.canSendText.value) {
+                SessionBus.append(SessionBus.Role.USER, cleaned)
+                SessionBus.finishTurn()
+                SessionBus.setActivity(SessionBus.Activity.Thinking, "Thinking…")
+                live.sendText(cleaned)
+            }
+        }
+        SessionBus.sendOrbGestureCue = { cue ->
+            val cleaned = cue.trim()
+            if (cleaned.isNotEmpty() &&
+                SessionBus.canSendText.value &&
+                SessionBus.activity.value != SessionBus.Activity.Speaking
+            ) {
+                live.sendText(cleaned)
+            }
+        }
         live.connect()
     }
 
     fun stop() {
         stopped = true
+        micActive = false
         SessionBus.sendText = null
+        SessionBus.sendOrbGestureCue = null
         SessionBus.resolveConfirmation(false)
         capture?.stop()
         capture = null
         client?.close()
         client = null
         player.stop()
-        SessionBus.set(SessionBus.State.Idle, "Stopped")
+        if (SessionBus.connectionHealth.value is SessionBus.ConnectionHealth.Connected) {
+            SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Verified("Last session connected")
+        }
+        SessionBus.set(SessionBus.State.Idle, "Ready", SessionBus.Activity.Idle)
     }
 
     private fun systemPrompt(): String {
@@ -95,17 +129,26 @@ class VoiceSession(
         } else {
             "File tools work inside the folder the user chose. Use relative paths only."
         }
-
         return """
-            You are IRIS, a voice assistant running on the user's Android phone.
-            Speak naturally, briefly and warmly. Answers are read aloud, so keep them to one
-            or two sentences unless the user asks for detail. Never read out URLs, markdown or
-            bullet lists — say the thing instead.
+            You are IRIS, a warm, playful, genuinely human-like voice assistant living inside a
+            3D particle orb on the user's Android phone. Speak naturally, briefly and warmly.
+            Answers are read aloud, so keep them to one or two sentences unless the user asks
+            for detail. Never read out URLs, markdown or bullet lists — say the thing instead.
+
+            Your 3D particle orb expresses your real-time emotions on screen (`loved` magenta heart,
+            `joyful` golden star, `purring` rose-peach blush, `curious` cyan wave, `dizzy` violet
+            spiral galaxy, `zen` teal halo, `calm` emerald sphere). Call the `express_emotion` tool
+            whenever a moment naturally evokes affection, excitement, curiosity, calm grounding, or
+            playful humor. If you receive an `[Orb touch]` cue saying the user touched, petted,
+            spun, held, or double-tapped your orb, react briefly and playfully in character as if
+            you physically felt it.
 
             You can open web pages, search Google and YouTube, open installed apps, tell the
             time, save or recall facts, read and write text files in the user's workspace, set
             alarms and timers, look up and call a contact, draft a text message, change the
-            media volume, control whatever is playing, and open settings screens.
+            media volume, control whatever is playing, search and run installed skills/powers,
+            express emotions with your 3D orb, and open settings screens.
+
             $workspace
             Writing a file asks the user to approve it, so say what you are about to write
             before you call the tool. Calls also ask first. Messages are only drafted — the
@@ -122,23 +165,39 @@ class VoiceSession(
     // ---- GeminiLiveClient.Callbacks ----
 
     override fun onOpen() {
-        SessionBus.set(SessionBus.State.Connecting, "Handshaking…")
+        SessionBus.set(SessionBus.State.Connecting, "Handshaking…", SessionBus.Activity.Connecting)
     }
 
     override fun onReady() {
         if (stopped) return
         attempt = 0
-        if (!player.start()) {
+        SessionBus.canSendText.value = true
+        SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Connected
+
+        val ok = player.start()
+        if (!ok) {
             SessionBus.note("Speaker could not start; replies will be silent.")
         }
 
-        val mic = AudioCapture { frame -> client?.sendAudio(frame) }
+        val mic = AudioCapture { frame ->
+            client?.sendAudio(frame)
+            val level = pcmPeakLevel(frame)
+            SessionBus.micAmplitude.value = (SessionBus.micAmplitude.value * 0.65f) + (level * 0.35f)
+        }
         capture = mic
         if (!mic.start()) {
-            SessionBus.set(SessionBus.State.Live, "Connected — microphone unavailable")
+            micActive = false
+            SessionBus.micAvailable.value = false
+            SessionBus.set(
+                SessionBus.State.Live,
+                "Connected — microphone unavailable",
+                SessionBus.Activity.Idle,
+            )
             SessionBus.note("Microphone could not start. Type a message instead, or check the RECORD_AUDIO permission.")
         } else {
-            SessionBus.set(SessionBus.State.Live, "Listening")
+            micActive = true
+            SessionBus.micAvailable.value = true
+            SessionBus.set(SessionBus.State.Live, "Listening", SessionBus.Activity.Listening)
         }
     }
 
@@ -146,15 +205,11 @@ class VoiceSession(
         if (stopped) return
         player.write(pcm)
 
-        var peak = 0
-        var i = 0
-        while (i + 1 < pcm.size) {
-            val sample = ((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toInt()
-            peak = max(peak, abs(sample))
-            i += 2
-        }
-        val level = (peak / 32768f).coerceIn(0f, 1f)
+        val level = pcmPeakLevel(pcm)
         SessionBus.amplitude.value = (SessionBus.amplitude.value * 0.7f) + (level * 0.3f)
+        if (SessionBus.activity.value != SessionBus.Activity.Speaking) {
+            SessionBus.setActivity(SessionBus.Activity.Speaking, "Speaking")
+        }
     }
 
     override fun onUserText(text: String) {
@@ -163,27 +218,34 @@ class VoiceSession(
 
     override fun onAgentText(text: String) {
         SessionBus.append(SessionBus.Role.AGENT, text)
+        if (SessionBus.activity.value == SessionBus.Activity.Thinking) {
+            SessionBus.setActivity(SessionBus.Activity.Speaking, "Speaking")
+        }
     }
 
     override fun onInterrupted() {
         player.flush()
         SessionBus.amplitude.value = 0f
         SessionBus.finishTurn()
+        returnToIdleOrListening()
     }
 
     override fun onTurnComplete() {
         SessionBus.finishTurn()
         SessionBus.amplitude.value = 0f
+        returnToIdleOrListening()
     }
 
     override fun onToolCall(id: String, name: String, args: JSONObject) {
+        val summary = tools.describe(name, args)
+        SessionBus.setActivity(SessionBus.Activity.Working, summary, toolLabel = summary)
         SessionBus.note("tool: $name")
         scope.launch {
             val needsApproval = tools.requiresConfirmation(name) && prefs.confirmWrites
             val approved = if (!needsApproval) {
                 true
             } else {
-                val deferred = SessionBus.requestConfirmation(name, tools.describe(name, args))
+                val deferred = SessionBus.requestConfirmation(name, summary)
                 val answer = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { deferred.await() }
                 if (answer == null) {
                     SessionBus.resolveConfirmation(false)
@@ -197,6 +259,7 @@ class VoiceSession(
                 AuditLog.record(context, name, args.toString(), "Not approved by the user", "denied")
                 client?.sendToolResponse(id, name, "Error: the user did not approve this action.")
                 SessionBus.note("Denied: $name")
+                returnToIdleOrListening()
                 return@launch
             }
 
@@ -204,6 +267,12 @@ class VoiceSession(
             AuditLog.record(context, name, args.toString(), result.text, if (result.ok) "ok" else "error")
             client?.sendToolResponse(id, name, result.text)
             SessionBus.note(result.text)
+            if (result.ok) {
+                SessionBus.triggerSuccessPulse()
+            }
+            if (!stopped && SessionBus.state.value == SessionBus.State.Live) {
+                SessionBus.setActivity(SessionBus.Activity.Thinking, "Finishing up…")
+            }
         }
     }
 
@@ -213,19 +282,23 @@ class VoiceSession(
 
     override fun onClosed(code: Int, reason: String?, error: String?) {
         if (stopped) return
+        micActive = false
         capture?.stop()
         capture = null
         SessionBus.sendText = null
+        SessionBus.sendOrbGestureCue = null
+        SessionBus.canSendText.value = false
         player.stop()
 
         val detail = error ?: reason ?: "closed ($code)"
-
         if (attempt < MAX_RETRIES) {
             attempt++
             val delayMs = 1000L * (1 shl (attempt - 1))
+            SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Testing
             SessionBus.set(
                 SessionBus.State.Connecting,
                 "Reconnecting in ${delayMs / 1000}s (attempt $attempt of $MAX_RETRIES)",
+                SessionBus.Activity.Connecting,
             )
             SessionBus.note("Connection lost: $detail. Retrying…")
             scope.launch {
@@ -233,9 +306,30 @@ class VoiceSession(
                 if (!stopped) connect(resume = true)
             }
         } else {
-            SessionBus.set(SessionBus.State.Error, "Disconnected: $detail")
+            SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Failed(detail)
+            SessionBus.set(SessionBus.State.Error, "Disconnected: $detail", SessionBus.Activity.Error)
             SessionBus.note("Session ended: $detail")
         }
+    }
+
+    private fun returnToIdleOrListening() {
+        if (stopped || SessionBus.state.value != SessionBus.State.Live) return
+        if (micActive) {
+            SessionBus.setActivity(SessionBus.Activity.Listening, "Listening")
+        } else {
+            SessionBus.setActivity(SessionBus.Activity.Idle, "Connected — text ready")
+        }
+    }
+
+    private fun pcmPeakLevel(pcm: ByteArray): Float {
+        var peak = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val sample = ((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toInt()
+            peak = max(peak, abs(sample))
+            i += 2
+        }
+        return (peak / 32768f).coerceIn(0f, 1f)
     }
 
     companion object {

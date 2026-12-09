@@ -123,7 +123,7 @@ class VoiceSessionService : Service() {
     private fun shutdown() {
         session?.stop()
         session = null
-        SessionBus.set(SessionBus.State.Idle, "Stopped")
+        SessionBus.set(SessionBus.State.Idle, "Ready", SessionBus.Activity.Idle)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

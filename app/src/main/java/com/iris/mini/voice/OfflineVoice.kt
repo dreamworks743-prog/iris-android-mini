@@ -7,21 +7,32 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
 /**
  * Offline voice: the platform recogniser in, the platform voice out, [LocalRouter] in between.
  *
- * No model, no network, no cost. It only understands the deterministic commands the router
- * knows — which is the honest limit of an offline assistant without a local LLM (plan §4.8).
- * Must be created and used on the main thread.
+ * Also powers emotion-tuned spoken playback for idle orb AI reactions with start/done hooks
+ * so the 3D orb can shimmer softly while IRIS speaks. Must be created and used on the main thread.
  */
 class OfflineVoice(private val context: Context) {
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var queuedSpeech: String? = null
+    private var queuedSpeech: QueuedUtterance? = null
+    private var onUtteranceStart: (() -> Unit)? = null
+    private var onUtteranceDone: (() -> Unit)? = null
+    private var utteranceCounter = 0
+
+    private data class QueuedUtterance(
+        val text: String,
+        val pitch: Float,
+        val rate: Float,
+        val onStart: () -> Unit,
+        val onDone: () -> Unit,
+    )
 
     fun prepare() {
         ensureRecognizer()
@@ -72,22 +83,68 @@ class OfflineVoice(private val context: Context) {
     }
 
     fun speak(text: String) {
+        speakEmotional(text = text, pitch = 1.0f, rate = 1.0f)
+    }
+
+    fun speakEmotional(
+        text: String,
+        pitch: Float = 1.0f,
+        rate: Float = 1.0f,
+        onStart: () -> Unit = {},
+        onDone: () -> Unit = {},
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
         val engine = tts
         if (engine == null || !ttsReady) {
-            queuedSpeech = text
+            queuedSpeech = QueuedUtterance(cleaned, pitch, rate, onStart, onDone)
             ensureTts()
             return
         }
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "iris-offline")
+        speakNow(engine, cleaned, pitch, rate, onStart, onDone)
+    }
+
+    fun stopSpeaking() {
+        queuedSpeech = null
+        val done = onUtteranceDone
+        onUtteranceStart = null
+        onUtteranceDone = null
+        runCatching { tts?.stop() }
+        done?.invoke()
     }
 
     fun shutdown() {
         runCatching { recognizer?.destroy() }
         recognizer = null
+        queuedSpeech = null
+        onUtteranceStart = null
+        onUtteranceDone = null
         runCatching { tts?.stop() }
         runCatching { tts?.shutdown() }
         tts = null
         ttsReady = false
+    }
+
+    private fun speakNow(
+        engine: TextToSpeech,
+        text: String,
+        pitch: Float,
+        rate: Float,
+        onStart: () -> Unit,
+        onDone: () -> Unit,
+    ) {
+        onUtteranceStart = onStart
+        onUtteranceDone = onDone
+        runCatching {
+            engine.setPitch(pitch.coerceIn(0.75f, 1.30f))
+            engine.setSpeechRate(rate.coerceIn(0.75f, 1.25f))
+            val id = "iris-orb-${++utteranceCounter}"
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        }.onFailure {
+            onUtteranceStart = null
+            onUtteranceDone = null
+            onDone()
+        }
     }
 
     private fun ensureRecognizer(): SpeechRecognizer? {
@@ -103,11 +160,30 @@ class OfflineVoice(private val context: Context) {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 runCatching {
-                    tts?.language = Locale.ENGLISH
+                    val engine = tts ?: return@runCatching
+                    engine.language = Locale.ENGLISH
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            onUtteranceStart?.invoke()
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            onUtteranceDone?.invoke()
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            onUtteranceDone?.invoke()
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            onUtteranceDone?.invoke()
+                        }
+                    })
                     ttsReady = true
                     queuedSpeech?.let { pending ->
                         queuedSpeech = null
-                        tts?.speak(pending, TextToSpeech.QUEUE_FLUSH, null, "iris-offline")
+                        speakNow(engine, pending.text, pending.pitch, pending.rate, pending.onStart, pending.onDone)
                     }
                 }
             }

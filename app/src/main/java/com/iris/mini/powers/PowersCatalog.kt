@@ -86,11 +86,14 @@ object PowersCatalog {
         }
     }
 
+    private val keywordsRegex = Regex("""keywords:\s*\[([^\]]*)\]""")
+    private val sampleArgsRegex = Regex("""sampleArgs:\s*(\{.*?\}),?\s*\r?\n""")
+
     private fun grab(source: String, field: String): String? =
         Regex("""$field:\s*"((?:[^"\\]|\\.)*)"""").find(source)?.groupValues?.get(1)
 
     private fun keywordList(source: String): String {
-        val raw = Regex("""keywords:\s*\[([^\]]*)]""").find(source)?.groupValues?.get(1) ?: return ""
+        val raw = keywordsRegex.find(source)?.groupValues?.get(1) ?: return ""
         return raw.split(',')
             .map { it.trim().trim('"', '\'') }
             .filter { it.isNotEmpty() }
@@ -98,7 +101,7 @@ object PowersCatalog {
     }
 
     private fun sampleArgs(source: String): String {
-        val raw = Regex("""sampleArgs:\s*(\{.*?}),?\s*\n""").find(source)?.groupValues?.get(1)
+        val raw = sampleArgsRegex.find(source)?.groupValues?.get(1)
         return raw ?: "{}"
     }
 }

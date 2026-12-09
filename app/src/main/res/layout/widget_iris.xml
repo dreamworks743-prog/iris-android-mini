@@ -3,7 +3,7 @@
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#04140C"
+    android:background="#020A07"
     android:orientation="vertical"
     android:padding="12dp">
 
@@ -13,7 +13,7 @@
         android:layout_height="wrap_content"
         android:letterSpacing="0.3"
         android:text="IRIS"
-        android:textColor="#00E676"
+        android:textColor="#00D985"
         android:textSize="15sp"
         android:textStyle="bold" />
 
@@ -23,7 +23,7 @@
         android:layout_height="wrap_content"
         android:paddingTop="2dp"
         android:text="Tap to talk"
-        android:textColor="#E6F4EC"
+        android:textColor="#E7F3ED"
         android:textSize="11sp" />
 
     <TextView
@@ -32,7 +32,6 @@
         android:layout_height="wrap_content"
         android:paddingTop="8dp"
         android:text="Stop session"
-        android:textColor="#FF7B72"
+        android:textColor="#E57368"
         android:textSize="10sp" />
-
 </LinearLayout>
