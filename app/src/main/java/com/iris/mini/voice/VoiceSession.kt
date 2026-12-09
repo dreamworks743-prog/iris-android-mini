@@ -4,6 +4,7 @@ import android.content.Context
 import com.iris.mini.data.AuditLog
 import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
+import com.iris.mini.data.TranscriptStore
 import com.iris.mini.tools.ToolRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,13 +13,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 
 /**
  * Orchestrates one voice session: microphone -> Live API (direct or relay) -> speaker,
- * with tool confirmation gates, SQLite audit logging, session resumption, exponential
- * backoff reconnect, and real-time audio/activity telemetry for the Living Particle Orb.
+ * with tool confirmation gates, SQLite audit & transcript logging, multimodal photo/screen turns,
+ * multilingual voice persona, session resumption, exponential backoff reconnect, and real-time
+ * audio/activity telemetry for the Living Particle Orb.
  */
 class VoiceSession(
     private val context: Context,
@@ -40,8 +43,24 @@ class VoiceSession(
 
     private var attempt = 0
     private var resumeHandle: String? = null
+    private var sessionId: String = UUID.randomUUID().toString()
+    private val persistedMessageIds = mutableSetOf<Long>()
 
     fun start() = connect(resume = false)
+
+    fun sendPhoto(jpeg: ByteArray, prompt: String? = null): Boolean {
+        val live = client
+        if (stopped || live == null || !live.isReady()) {
+            SessionBus.note("Error: start a session first.")
+            return false
+        }
+        val label = prompt?.trim().orEmpty().ifBlank { "📷 photo" }
+        SessionBus.append(SessionBus.Role.USER, label)
+        SessionBus.finishTurn()
+        SessionBus.setActivity(SessionBus.Activity.Thinking, "Looking…")
+        live.sendImage(jpeg = jpeg, mime = "image/jpeg", prompt = prompt)
+        return true
+    }
 
     private fun connect(resume: Boolean) {
         stopped = false
@@ -61,8 +80,10 @@ class VoiceSession(
         if (!resume) {
             attempt = 0
             resumeHandle = null
+            sessionId = UUID.randomUUID().toString()
+            persistedMessageIds.clear()
             SessionBus.clear()
-            SessionBus.note("Model ${prefs.model} · voice ${prefs.voice}")
+            SessionBus.note("Model ${prefs.model} · voice ${prefs.voice} · lang ${prefs.voiceLanguage}")
         } else {
             player = AudioPlayer()
         }
@@ -82,6 +103,7 @@ class VoiceSession(
             toolDeclarations = tools.declarations(),
             resumptionHandle = resumeHandle,
             serverUrl = relay,
+            languageCode = Prefs.liveLanguageCode(prefs.voiceLanguage),
             callbacks = this,
         )
         client = live
@@ -103,6 +125,7 @@ class VoiceSession(
                 live.sendText(cleaned)
             }
         }
+        SessionBus.sendPhoto = { jpeg, prompt -> sendPhoto(jpeg, prompt) }
         live.connect()
     }
 
@@ -111,12 +134,16 @@ class VoiceSession(
         micActive = false
         SessionBus.sendText = null
         SessionBus.sendOrbGestureCue = null
+        SessionBus.sendPhoto = null
         SessionBus.resolveConfirmation(false)
         capture?.stop()
         capture = null
         client?.close()
         client = null
         player.stop()
+        scope.launch(Dispatchers.IO) {
+            TranscriptStore.prune(context, prefs.transcriptRetentionDays)
+        }
         if (SessionBus.connectionHealth.value is SessionBus.ConnectionHealth.Connected) {
             SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Verified("Last session connected")
         }
@@ -129,7 +156,10 @@ class VoiceSession(
         } else {
             "File tools work inside the folder the user chose. Use relative paths only."
         }
+        val languageInstruction = Prefs.languagePersonaBlock(prefs.voiceLanguage)
         return """
+            $languageInstruction
+
             You are IRIS, a warm, playful, genuinely human-like voice assistant living inside a
             3D particle orb on the user's Android phone. Speak naturally, briefly and warmly.
             Answers are read aloud, so keep them to one or two sentences unless the user asks
@@ -145,14 +175,21 @@ class VoiceSession(
 
             You can open web pages, search Google and YouTube, open installed apps, tell the
             time, save or recall facts, read and write text files in the user's workspace, set
-            alarms and timers, look up and call a contact, draft a text message, change the
-            media volume, control whatever is playing, search and run installed skills/powers,
-            express emotions with your 3D orb, and open settings screens.
+            alarms and timers, look up and call a contact, draft an SMS message, open WhatsApp
+            with a prefilled message (`send_whatsapp`), open turn-by-turn navigation (`navigate_to`),
+            check real live weather and forecasts (`get_weather`), read upcoming calendar events
+            (`read_calendar`), create calendar events (`create_event`, passing ISO `yyyy-MM-ddTHH:mm`),
+            list and run saved user routines (`list_routines`, `run_routine`), open OEM battery
+            settings (`fix_battery_settings`), answer questions about photos or screenshots the
+            user shares, change the media volume, control whatever is playing, search and run
+            installed skills/powers, express emotions with your 3D orb, and open settings screens.
 
             $workspace
-            Writing a file asks the user to approve it, so say what you are about to write
-            before you call the tool. Calls also ask first. Messages are only drafted — the
-            user always sends them. Never claim a call connected or a message was delivered.
+            Writing a file, calling a contact, creating a calendar event, and running a routine ask
+            the user to approve first, so say what you are about to do before calling the tool.
+            SMS and WhatsApp messages are only prefilled — the user always taps send. Never claim
+            a call connected or a message was delivered. Always call `get_weather` for weather —
+            never guess the temperature or forecast.
 
             When a tool fails, say what went wrong in one short sentence and suggest the
             alternative. Never claim you did something you did not do.
@@ -233,7 +270,22 @@ class VoiceSession(
     override fun onTurnComplete() {
         SessionBus.finishTurn()
         SessionBus.amplitude.value = 0f
+        persistRecentTurn()
         returnToIdleOrListening()
+    }
+
+    private fun persistRecentTurn() {
+        val toSave = SessionBus.messages.value
+            .filter { it.role != SessionBus.Role.SYSTEM }
+            .takeLast(2)
+            .filter { persistedMessageIds.add(it.id) }
+        if (toSave.isEmpty()) return
+        val sid = sessionId
+        scope.launch(Dispatchers.IO) {
+            toSave.forEach { msg ->
+                TranscriptStore.append(context, sid, msg.role.name, msg.text)
+            }
+        }
     }
 
     override fun onToolCall(id: String, name: String, args: JSONObject) {
@@ -287,6 +339,7 @@ class VoiceSession(
         capture = null
         SessionBus.sendText = null
         SessionBus.sendOrbGestureCue = null
+        SessionBus.sendPhoto = null
         SessionBus.canSendText.value = false
         player.stop()
 

@@ -67,6 +67,7 @@ object SessionBus {
     val aiEmotion = MutableStateFlow<EmotionEvent?>(null)
     val messages = MutableStateFlow<List<Message>>(emptyList())
     val pending = MutableStateFlow<Confirmation?>(null)
+    val wakeWordActive = MutableStateFlow(false)
 
     /** Set by the session so the UI can send typed turns without a microphone. */
     @Volatile
@@ -75,6 +76,10 @@ object SessionBus {
     /** Set by the live session so orb touch gestures can cue Gemini Live without cluttering chat. */
     @Volatile
     var sendOrbGestureCue: ((String) -> Unit)? = null
+
+    /** Set by the live session so CameraSheet (F4) and ScreenCaptureService (F12) can send JPEG frames. */
+    @Volatile
+    var sendPhoto: ((ByteArray, String?) -> Boolean)? = null
 
     private var nextId = 1L
 

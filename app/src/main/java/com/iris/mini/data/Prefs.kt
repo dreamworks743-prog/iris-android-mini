@@ -43,12 +43,12 @@ class Prefs(context: Context) {
         }
 
     var model: String
-        get() = sp.getString(KEY_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
+        get() = sanitizeModel(sp.getString(KEY_MODEL, DEFAULT_MODEL))
         set(value) = sp.edit().putString(KEY_MODEL, value.trim().ifBlank { DEFAULT_MODEL }).apply()
 
     var voice: String
-        get() = sp.getString(KEY_VOICE, VOICES.first()) ?: VOICES.first()
-        set(value) = sp.edit().putString(KEY_VOICE, value).apply()
+        get() = sanitizeVoice(sp.getString(KEY_VOICE, DEFAULT_VOICE))
+        set(value) = sp.edit().putString(KEY_VOICE, sanitizeVoice(value)).apply()
 
     /** SAF tree Uri the file tools are allowed to touch. Empty until the user picks one. */
     var workspaceUri: String
@@ -68,6 +68,36 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_SERVER, "") ?: ""
         set(value) = sp.edit().putString(KEY_SERVER, value.trim().trimEnd('/')).apply()
 
+    /** Voice language: "auto", "en-IN", "hi-IN", or "hinglish". Default "auto". */
+    var voiceLanguage: String
+        get() = sanitizeLanguage(sp.getString(KEY_VOICE_LANGUAGE, LANG_AUTO))
+        set(value) = sp.edit().putString(KEY_VOICE_LANGUAGE, sanitizeLanguage(value)).apply()
+
+    /** Upload local crash reports to the configured relay server's POST /crash endpoint. */
+    var crashUploadEnabled: Boolean
+        get() = sp.getBoolean(KEY_CRASH_UPLOAD, true)
+        set(value) = sp.edit().putBoolean(KEY_CRASH_UPLOAD, value).apply()
+
+    /** Dismisses the OEM battery optimisation onboarding card once acknowledged. */
+    var batteryGuideDone: Boolean
+        get() = sp.getBoolean(KEY_BATTERY_GUIDE_DONE, false)
+        set(value) = sp.edit().putBoolean(KEY_BATTERY_GUIDE_DONE, value).apply()
+
+    /** Opt-in offline wake-word service ("Hey IRIS"). Off by default. */
+    var wakeWordEnabled: Boolean
+        get() = sp.getBoolean(KEY_WAKE_WORD_ENABLED, false)
+        set(value) = sp.edit().putBoolean(KEY_WAKE_WORD_ENABLED, value).apply()
+
+    /** When true, wake word stops automatically if the charger is unplugged. */
+    var wakeWordChargingOnly: Boolean
+        get() = sp.getBoolean(KEY_WAKE_WORD_CHARGING_ONLY, true)
+        set(value) = sp.edit().putBoolean(KEY_WAKE_WORD_CHARGING_ONLY, value).apply()
+
+    /** Saved transcript retention window in days (0 = keep forever). Default 30 days. */
+    var transcriptRetentionDays: Int
+        get() = sp.getInt(KEY_TRANSCRIPT_RETENTION_DAYS, DEFAULT_TRANSCRIPT_RETENTION_DAYS).coerceAtLeast(0)
+        set(value) = sp.edit().putInt(KEY_TRANSCRIPT_RETENTION_DAYS, value.coerceAtLeast(0)).apply()
+
     fun hasCredentials(): Boolean = apiKey.isNotBlank() || serverUrl.isNotBlank()
 
     companion object {
@@ -79,10 +109,89 @@ class Prefs(context: Context) {
         private const val KEY_WORKSPACE = "workspace_uri"
         private const val KEY_CONFIRM = "confirm_writes"
         private const val KEY_SERVER = "server_url"
+        private const val KEY_VOICE_LANGUAGE = "voice_language"
+        private const val KEY_CRASH_UPLOAD = "crash_upload_enabled"
+        private const val KEY_BATTERY_GUIDE_DONE = "battery_guide_done"
+        private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_WAKE_WORD_CHARGING_ONLY = "wake_word_charging_only"
+        private const val KEY_TRANSCRIPT_RETENTION_DAYS = "transcript_retention_days"
 
-        /** Default Live model. Override in Settings if your account uses another one. */
-        const val DEFAULT_MODEL = "gemini-3.8-live"
+        private const val LEGACY_UNSUPPORTED_MODEL = "gemini-3.8-live"
+        private const val LEGACY_UNSUPPORTED_VOICE = "Lyra"
 
-        val VOICES = listOf("Lyra", "Puck")
+        /** Verified public Gemini Live API native audio model. Override in Settings if needed. */
+        const val DEFAULT_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+
+        const val DEFAULT_VOICE = "Aoede"
+
+        /** Verified standard Gemini Live API prebuilt neural voices. */
+        val VOICES = listOf("Aoede", "Puck", "Kore", "Zephyr")
+
+        const val LANG_AUTO = "auto"
+        const val LANG_EN_IN = "en-IN"
+        const val LANG_HI_IN = "hi-IN"
+        const val LANG_HINGLISH = "hinglish"
+
+        val VOICE_LANGUAGES = listOf(
+            LANG_AUTO to "Auto",
+            LANG_EN_IN to "English",
+            LANG_HI_IN to "Hindi",
+            LANG_HINGLISH to "Hinglish",
+        )
+
+        const val DEFAULT_TRANSCRIPT_RETENTION_DAYS = 30
+
+        internal fun sanitizeModel(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return when {
+                trimmed.isEmpty() -> DEFAULT_MODEL
+                trimmed.equals(LEGACY_UNSUPPORTED_MODEL, ignoreCase = true) -> DEFAULT_MODEL
+                else -> trimmed
+            }
+        }
+
+        internal fun sanitizeVoice(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return when {
+                trimmed.isEmpty() -> DEFAULT_VOICE
+                trimmed.equals(LEGACY_UNSUPPORTED_VOICE, ignoreCase = true) -> DEFAULT_VOICE
+                else -> trimmed
+            }
+        }
+
+        fun sanitizeLanguage(raw: String?): String = when (raw?.trim()) {
+            LANG_EN_IN -> LANG_EN_IN
+            LANG_HI_IN -> LANG_HI_IN
+            LANG_HINGLISH -> LANG_HINGLISH
+            else -> LANG_AUTO
+        }
+
+        /** Maps the user's voice language setting to Gemini Live `speechConfig.languageCode` (null = omit). */
+        fun liveLanguageCode(language: String): String? = when (sanitizeLanguage(language)) {
+            LANG_EN_IN -> LANG_EN_IN
+            LANG_HI_IN, LANG_HINGLISH -> LANG_HI_IN
+            else -> null
+        }
+
+        /** Prepended to the system prompt so the model always follows the chosen language style. */
+        fun languagePersonaBlock(language: String): String = when (sanitizeLanguage(language)) {
+            LANG_HINGLISH ->
+                "Reply in Hinglish: Hindi grammar and everyday words, English for technical terms, " +
+                    "written in Latin letters. Never switch to Devanagari."
+            LANG_HI_IN ->
+                "Reply in natural spoken Hindi. Devanagari is fine for text, but keep sentences short."
+            LANG_EN_IN ->
+                "Reply in Indian English."
+            else ->
+                "Match the language the user speaks; if they mix Hindi and English, reply in the same mix."
+        }
+
+        /** Language tag for Android SpeechRecognizer and TextToSpeech. */
+        fun offlineLanguageTag(language: String, defaultTag: String = java.util.Locale.getDefault().toLanguageTag()): String =
+            when (sanitizeLanguage(language)) {
+                LANG_HI_IN, LANG_HINGLISH -> LANG_HI_IN
+                LANG_EN_IN -> LANG_EN_IN
+                else -> defaultTag
+            }
     }
 }

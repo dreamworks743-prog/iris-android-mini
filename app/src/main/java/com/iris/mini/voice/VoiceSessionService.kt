@@ -50,6 +50,9 @@ class VoiceSessionService : Service() {
     private fun startSession() {
         if (session != null) return
 
+        // Stop wake-word recognition immediately so two mic listeners never overlap.
+        WakeWordService.stop(this)
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {

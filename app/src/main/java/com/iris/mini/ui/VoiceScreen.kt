@@ -90,15 +90,16 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iris.mini.R
-import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
+import com.iris.mini.tools.BatteryGuide
 import com.iris.mini.tools.Workspace
 import com.iris.mini.voice.LocalRouter
 import com.iris.mini.voice.OfflineVoice
 import com.iris.mini.voice.OrbAiBridge
+import com.iris.mini.voice.OrbLiveVoiceEngine
 import com.iris.mini.voice.SessionBus
 import com.iris.mini.voice.VoiceSessionService
-import kotlinx.coroutines.CancellationException
+import com.iris.mini.voice.WakeWordService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -126,10 +127,15 @@ fun VoiceScreen() {
     val aiEmotionEvent by SessionBus.aiEmotion.collectAsStateWithLifecycle()
     val messages by SessionBus.messages.collectAsStateWithLifecycle()
     val pending by SessionBus.pending.collectAsStateWithLifecycle()
+    val wakeWordActive by SessionBus.wakeWordActive.collectAsStateWithLifecycle()
 
     var showSettings by remember { mutableStateOf(false) }
     var showPowers by remember { mutableStateOf(false) }
     var showAudit by remember { mutableStateOf(false) }
+    var showCamera by remember { mutableStateOf(false) }
+    var showScreenAsk by remember { mutableStateOf(false) }
+    var showRoutines by remember { mutableStateOf(false) }
+    var showBatteryCard by remember { mutableStateOf(BatteryGuide.showFirstRunCard(context)) }
     var activeQuickAction by remember { mutableStateOf<QuickActionType?>(null) }
     var showTranscript by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
@@ -139,20 +145,22 @@ fun VoiceScreen() {
     var offlineBusy by remember { mutableStateOf(false) }
     var orbEmotion by remember { mutableStateOf(OrbEmotion.Calm) }
     var emotionStamp by remember { mutableLongStateOf(0L) }
-    var orbReaction by remember { mutableStateOf<OrbReactionState>(OrbReactionState.Idle) }
-    var orbVoiceMuted by remember { mutableStateOf(false) }
-    var ttsSpeaking by remember { mutableStateOf(false) }
-    var ttsPulseLevel by remember { mutableStateOf(0f) }
 
-    val recentTouchMoments = remember { ArrayDeque<String>() }
     val reactionJobHolder = remember { arrayOfNulls<Job>(1) }
     var lastSpokenAtMs by remember { mutableLongStateOf(0L) }
     var lastSpokenEmotion by remember { mutableStateOf<OrbEmotion?>(null) }
 
     val offlineVoice = remember(context) { OfflineVoice(context) }
-    DisposableEffect(offlineVoice) {
+    val orbLiveVoice = remember(context) { OrbLiveVoiceEngine(context, prefs, scope) }
+    val orbReaction by orbLiveVoice.reaction.collectAsStateWithLifecycle()
+    val orbVoiceMuted by orbLiveVoice.muted.collectAsStateWithLifecycle()
+    val orbVoiceAmplitude by orbLiveVoice.amplitude.collectAsStateWithLifecycle()
+    val orbAiEmotionEvent by orbLiveVoice.aiEmotion.collectAsStateWithLifecycle()
+
+    DisposableEffect(offlineVoice, orbLiveVoice) {
         onDispose {
             reactionJobHolder[0]?.cancel()
+            orbLiveVoice.disconnect(clearBubble = true)
             offlineVoice.shutdown()
         }
     }
@@ -172,26 +180,11 @@ fun VoiceScreen() {
     val effectiveAudio = when {
         effectiveActivity == SessionBus.Activity.Speaking -> speakerAmplitude
         effectiveActivity == SessionBus.Activity.Listening -> micAmplitude
-        ttsSpeaking -> ttsPulseLevel
+        orbVoiceAmplitude > 0.005f -> orbVoiceAmplitude
         else -> 0f
     }
 
-    // Subtle vocal shimmer while idle TTS speaks so the 3D orb breathes with IRIS's voice
-    LaunchedEffect(ttsSpeaking) {
-        if (!ttsSpeaking) {
-            ttsPulseLevel = 0f
-            return@LaunchedEffect
-        }
-        var phase = 0f
-        while (ttsSpeaking) {
-            ttsPulseLevel = 0.28f + 0.30f * ((sin(phase) + 1f) * 0.5f)
-            phase += 0.65f
-            delay(55L)
-        }
-        ttsPulseLevel = 0f
-    }
-
-    // Receive bidirectional AI emotion morphs from Gemini Live (`express_emotion` tool)
+    // Receive bidirectional AI emotion morphs from active full-mic Gemini Live (`express_emotion`)
     LaunchedEffect(aiEmotionEvent) {
         val ev = aiEmotionEvent ?: return@LaunchedEffect
         val parsed = OrbAiBridge.parseEmotion(ev.emotionName) ?: return@LaunchedEffect
@@ -199,13 +192,20 @@ fun VoiceScreen() {
         emotionStamp = ev.timestampMs
     }
 
-    // Stop idle TTS & reset to clean emerald when a voice or offline session first starts
+    // Receive bidirectional AI emotion morphs from idle speaker-only Gemini Live orb engine
+    LaunchedEffect(orbAiEmotionEvent) {
+        val ev = orbAiEmotionEvent ?: return@LaunchedEffect
+        val parsed = OrbAiBridge.parseEmotion(ev.emotionName) ?: return@LaunchedEffect
+        orbEmotion = parsed
+        emotionStamp = ev.timestampMs
+    }
+
+    // Stop idle orb Live socket cleanly when a full mic voice or offline session starts
     LaunchedEffect(running, offlineBusy) {
         if (running || offlineBusy) {
             reactionJobHolder[0]?.cancel()
+            orbLiveVoice.disconnect(clearBubble = true)
             offlineVoice.stopSpeaking()
-            ttsSpeaking = false
-            orbReaction = OrbReactionState.Idle
             orbEmotion = OrbEmotion.Calm
             SessionBus.clearAiEmotion()
         }
@@ -216,11 +216,7 @@ fun VoiceScreen() {
         if (orbEmotion != OrbEmotion.Calm && orbEmotion.durationMs > 0L) {
             delay(orbEmotion.durationMs)
             orbEmotion = OrbEmotion.Calm
-            if (orbReaction is OrbReactionState.Speaking && !ttsSpeaking) {
-                orbReaction = OrbReactionState.Idle
-            } else if (orbReaction is OrbReactionState.NeedApiKey) {
-                orbReaction = OrbReactionState.Idle
-            }
+            orbLiveVoice.clearReactionIfNotSpeaking()
         }
     }
 
@@ -374,48 +370,24 @@ fun VoiceScreen() {
         }
     }
 
-    fun speakOrbReply(text: String, emotion: OrbEmotion) {
-        orbReaction = OrbReactionState.Speaking(
-            text = text,
-            emotion = emotion,
-            isPlayingAudio = !orbVoiceMuted,
-        )
-        if (!orbVoiceMuted && !running && !offlineBusy) {
-            offlineVoice.speakEmotional(
-                text = text,
-                pitch = emotion.ttsPitch,
-                rate = emotion.ttsRate,
-                onStart = {
-                    scope.launch {
-                        ttsSpeaking = true
-                        orbReaction = OrbReactionState.Speaking(text, emotion, isPlayingAudio = true)
-                    }
-                },
-                onDone = {
-                    scope.launch {
-                        ttsSpeaking = false
-                        val current = orbReaction
-                        if (current is OrbReactionState.Speaking && current.text == text) {
-                            orbReaction = current.copy(isPlayingAudio = false)
-                        }
-                    }
-                },
-            )
-        }
-    }
-
-    fun handleOrbGesture(emotion: OrbEmotion, gestureDesc: String) {
+    fun handleOrbGesture(
+        emotion: OrbEmotion,
+        gestureDesc: String,
+        bypassCooldown: Boolean = false,
+    ) {
         orbEmotion = emotion
         emotionStamp = System.currentTimeMillis()
 
-        // Coalesce multi-tap sequences (~260ms) so double-tap Heart / triple-tap Star only speaks once
+        // Coalesce multi-tap sequences (~260ms) unless this is a direct wall-shatter impact
         reactionJobHolder[0]?.cancel()
         reactionJobHolder[0] = scope.launch {
-            delay(260L)
+            if (!bypassCooldown) {
+                delay(260L)
+            }
             val now = System.currentTimeMillis()
             val sameEmotion = lastSpokenEmotion == emotion
             val cooldownMs = if (sameEmotion) 4_500L else 2_200L
-            if (now - lastSpokenAtMs < cooldownMs) return@launch
+            if (!bypassCooldown && now - lastSpokenAtMs < cooldownMs) return@launch
 
             if (running && canSendText) {
                 val cueSender = SessionBus.sendOrbGestureCue ?: return@launch
@@ -427,42 +399,29 @@ fun VoiceScreen() {
 
             if (offlineBusy) return@launch
 
-            val key = prefs.apiKey
-            if (key.isBlank()) {
-                orbReaction = OrbReactionState.NeedApiKey(emotion)
-                return@launch
-            }
-
             lastSpokenAtMs = now
             lastSpokenEmotion = emotion
-            orbReaction = OrbReactionState.Thinking(emotion)
-
-            try {
-                val result = OrbAiBridge.reactToOrbTouch(
-                    apiKey = key,
-                    emotion = emotion,
-                    gestureDescription = gestureDesc,
-                    recentMoments = recentTouchMoments.toList(),
-                    memoryBlock = Memory.asPromptBlock(context),
-                )
-                when (result) {
-                    is OrbAiBridge.Result.Success -> {
-                        val reply = result.reply
-                        orbEmotion = reply.emotion
-                        emotionStamp = System.currentTimeMillis()
-                        if (recentTouchMoments.size >= 4) recentTouchMoments.removeFirst()
-                        recentTouchMoments.addLast("User $gestureDesc -> IRIS said: \"${reply.speech}\"")
-                        speakOrbReply(reply.speech, reply.emotion)
-                    }
-                    is OrbAiBridge.Result.Error -> {
-                        orbReaction = OrbReactionState.Error(result.message)
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            }
+            orbLiveVoice.reactToOrbTouch(emotion = emotion, gestureDescription = gestureDesc)
         }
     }
+
+    val orbController = rememberOrbCrystalController(
+        activity = effectiveActivity,
+        audioAmplitude = effectiveAudio,
+        lastSuccessPulseMs = lastSuccessPulseMs,
+        emotion = activeEmotion,
+        interactive = orbInteractive,
+        visible = !showTranscript,
+        onOrbShattered = { wallName, shatteredEmotion ->
+            // Automatically reform back into the natural calm emerald crystal orb while IRIS reacts aloud
+            val shapeLabel = shatteredEmotion.shape.name.lowercase()
+            handleOrbGesture(
+                emotion = OrbEmotion.Calm,
+                gestureDesc = "grabbed and flung your glowing $shapeLabel crystal orb straight into the $wallName of their phone, shattering your crystals everywhere before they magnetically swirl back together into your natural orb",
+                bypassCooldown = true,
+            )
+        },
+    )
 
     fun submitDraft() {
         val cleaned = draft.trim()
@@ -481,37 +440,10 @@ fun VoiceScreen() {
                 SessionBus.finishTurn()
                 if (answer.ok) SessionBus.triggerSuccessPulse()
                 offlineVoice.speak(answer.text)
-            } else if (prefs.apiKey.isNotBlank()) {
-                // Conversational Gemini API reply that speaks aloud AND morphs the 3D orb emotionally
+            } else if (prefs.hasCredentials()) {
+                // Conversational Gemini Live reply in real 24kHz neural voice + bidirectional orb morphs
                 reactionJobHolder[0]?.cancel()
-                reactionJobHolder[0] = scope.launch {
-                    orbReaction = OrbReactionState.Thinking(orbEmotion)
-                    val recentTurns = messages.takeLast(6).map { msg ->
-                        val who = if (msg.role == SessionBus.Role.USER) "User" else "IRIS"
-                        "$who: ${msg.text}"
-                    }
-                    val result = OrbAiBridge.chatEmotionally(
-                        apiKey = prefs.apiKey,
-                        userMessage = cleaned,
-                        recentTurns = recentTurns,
-                        memoryBlock = Memory.asPromptBlock(context),
-                    )
-                    when (result) {
-                        is OrbAiBridge.Result.Success -> {
-                            val reply = result.reply
-                            SessionBus.append(SessionBus.Role.AGENT, reply.speech)
-                            SessionBus.finishTurn()
-                            SessionBus.triggerSuccessPulse()
-                            orbEmotion = reply.emotion
-                            emotionStamp = System.currentTimeMillis()
-                            speakOrbReply(reply.speech, reply.emotion)
-                        }
-                        is OrbAiBridge.Result.Error -> {
-                            orbReaction = OrbReactionState.Error(result.message)
-                            SessionBus.note(result.message)
-                        }
-                    }
-                }
+                orbLiveVoice.sendIdleChat(userMessage = cleaned, currentOrbEmotion = orbEmotion)
             } else {
                 val fallback = LocalRouter.fallbackMessage()
                 SessionBus.note(fallback)
@@ -571,61 +503,49 @@ fun VoiceScreen() {
                 modifier = Modifier.padding(top = 10.dp),
             )
 
-            AnimatedContent(
-                targetState = showTranscript,
-                transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
+            HomeOrbContent(
+                orbController = orbController,
+                activity = effectiveActivity,
+                emotion = activeEmotion,
+                orbInteractive = orbInteractive,
+                orbReaction = orbReaction,
+                orbVoiceMuted = orbVoiceMuted,
+                status = if (offlineBusy && !running) "Listening offline…" else status,
+                activeToolLabel = activeToolLabel,
+                hasCredentials = hasCredentials,
+                latestMessage = messages.lastOrNull { it.role != SessionBus.Role.SYSTEM },
+                offlineBusy = offlineBusy,
+                showBatteryCard = showBatteryCard,
+                onOpenBatterySettings = {
+                    BatteryGuide.openBatterySettings(context)
+                    showBatteryCard = BatteryGuide.showFirstRunCard(context)
+                },
+                onDismissBatteryCard = {
+                    prefs.batteryGuideDone = true
+                    showBatteryCard = false
+                },
+                onEmotionChanged = { next ->
+                    if (orbInteractive) {
+                        orbEmotion = next
+                        emotionStamp = System.currentTimeMillis()
+                    }
+                },
+                onGestureTriggered = { next, desc ->
+                    if (orbInteractive) {
+                        handleOrbGesture(next, desc)
+                    }
+                },
+                onToggleOrbMute = {
+                    orbLiveVoice.toggleMute()
+                },
+                onOpenSettings = { showSettings = true },
+                onAskOffline = { askOffline() },
+                onOpenTranscript = { showTranscript = true },
+                onSelectQuickAction = { activeQuickAction = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                label = "homeOrTranscript",
-            ) { transcriptMode ->
-                if (transcriptMode) {
-                    TranscriptPane(
-                        messages = messages,
-                        onClear = { SessionBus.clear() },
-                        onClose = { showTranscript = false },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    HomeOrbContent(
-                        activity = effectiveActivity,
-                        emotion = activeEmotion,
-                        orbInteractive = orbInteractive,
-                        orbReaction = orbReaction,
-                        orbVoiceMuted = orbVoiceMuted,
-                        status = if (offlineBusy && !running) "Listening offline…" else status,
-                        activeToolLabel = activeToolLabel,
-                        hasCredentials = hasCredentials,
-                        audioAmplitude = effectiveAudio,
-                        lastSuccessPulseMs = lastSuccessPulseMs,
-                        latestMessage = messages.lastOrNull { it.role != SessionBus.Role.SYSTEM },
-                        offlineBusy = offlineBusy,
-                        onEmotionChanged = { next ->
-                            if (orbInteractive) {
-                                orbEmotion = next
-                                emotionStamp = System.currentTimeMillis()
-                            }
-                        },
-                        onGestureTriggered = { next, desc ->
-                            if (orbInteractive) {
-                                handleOrbGesture(next, desc)
-                            }
-                        },
-                        onToggleOrbMute = {
-                            orbVoiceMuted = !orbVoiceMuted
-                            if (orbVoiceMuted) {
-                                offlineVoice.stopSpeaking()
-                                ttsSpeaking = false
-                            }
-                        },
-                        onOpenSettings = { showSettings = true },
-                        onAskOffline = { askOffline() },
-                        onOpenTranscript = { showTranscript = true },
-                        onSelectQuickAction = { activeQuickAction = it },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-            }
+            )
 
             VoiceInteractionRow(
                 running = running,
@@ -637,6 +557,7 @@ fun VoiceScreen() {
                     focusRequester.requestFocus()
                     keyboardController?.show()
                 },
+                onOpenCamera = { showCamera = true },
                 onToggleVoice = {
                     if (running) {
                         VoiceSessionService.stop(context)
@@ -644,6 +565,7 @@ fun VoiceScreen() {
                         beginSession()
                     }
                 },
+                onOpenScreenAsk = { showScreenAsk = true },
                 onToggleTranscript = { showTranscript = !showTranscript },
                 modifier = Modifier.padding(top = 6.dp, bottom = 10.dp),
             )
@@ -655,6 +577,16 @@ fun VoiceScreen() {
                 onDraftChange = { draft = it },
                 onSend = { submitDraft() },
                 modifier = Modifier.padding(bottom = 12.dp),
+            )
+        }
+
+        // Full-screen touch-transparent crystal stage: unclipped so flung orbs strike real phone walls
+        if (!showTranscript) {
+            LivingCrystalStageCanvas(
+                controller = orbController,
+                activity = effectiveActivity,
+                emotion = activeEmotion,
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -727,9 +659,7 @@ fun VoiceScreen() {
                 hasCredentials = prefs.hasCredentials()
                 hasRelayUrl = prefs.serverUrl.isNotBlank()
                 workspaceLabel = Workspace.label(context)
-                if (orbReaction is OrbReactionState.NeedApiKey && prefs.apiKey.isNotBlank()) {
-                    orbReaction = OrbReactionState.Idle
-                }
+                orbLiveVoice.onSettingsUpdated()
                 showSettings = false
                 scope.launch { snackbarHostState.showSnackbar(feedback) }
             },
@@ -749,11 +679,74 @@ fun VoiceScreen() {
         AuditLogSheet(onDismiss = { showAudit = false })
     }
 
+    if (showTranscript) {
+        TranscriptSheet(
+            liveMessages = messages,
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showTranscript = false },
+        )
+    }
+
+    if (showCamera) {
+        CameraSheet(
+            sessionLive = running && canSendText,
+            onPhotoReady = { jpeg, prompt ->
+                val sender = SessionBus.sendPhoto
+                if (sender != null && sender(jpeg, prompt)) {
+                    scope.launch { snackbarHostState.showSnackbar("Photo sent to IRIS.") }
+                } else {
+                    scope.launch { snackbarHostState.showSnackbar("Start a voice session first to send a photo.") }
+                }
+            },
+            onError = { err ->
+                scope.launch { snackbarHostState.showSnackbar(err) }
+            },
+            onDismiss = { showCamera = false },
+        )
+    }
+
+    if (showScreenAsk) {
+        ScreenAskSheet(
+            sessionLive = running && canSendText,
+            onMessage = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showScreenAsk = false },
+        )
+    }
+
+    if (showRoutines) {
+        RoutinesSheet(
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showRoutines = false },
+        )
+    }
+
     activeQuickAction?.let { action ->
         QuickActionSheet(
             action = action,
             onDismiss = { activeQuickAction = null },
             onOpenPowers = { showPowers = true },
+            onOpenRoutines = { showRoutines = true },
+            onOpenScreenAsk = { showScreenAsk = true },
+            wakeWordActive = wakeWordActive,
+            onToggleWakeWord = {
+                if (wakeWordActive) {
+                    prefs.wakeWordEnabled = false
+                    WakeWordService.stop(context)
+                    scope.launch { snackbarHostState.showSnackbar("Hey IRIS wake word turned off.") }
+                } else if (!hasPermission(context, Manifest.permission.RECORD_AUDIO)) {
+                    extraPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                } else {
+                    prefs.wakeWordEnabled = true
+                    WakeWordService.start(context)
+                    scope.launch { snackbarHostState.showSnackbar("Hey IRIS wake word started.") }
+                }
+            },
             onToolResult = { result ->
                 scope.launch { snackbarHostState.showSnackbar(result) }
             },
@@ -910,6 +903,7 @@ private fun ConnectionStatusLine(
 
 @Composable
 private fun HomeOrbContent(
+    orbController: OrbCrystalController,
     activity: SessionBus.Activity,
     emotion: OrbEmotion,
     orbInteractive: Boolean,
@@ -918,10 +912,11 @@ private fun HomeOrbContent(
     status: String,
     activeToolLabel: String?,
     hasCredentials: Boolean,
-    audioAmplitude: Float,
-    lastSuccessPulseMs: Long,
     latestMessage: SessionBus.Message?,
     offlineBusy: Boolean,
+    showBatteryCard: Boolean,
+    onOpenBatterySettings: () -> Unit,
+    onDismissBatteryCard: () -> Unit,
     onEmotionChanged: (OrbEmotion) -> Unit,
     onGestureTriggered: (OrbEmotion, String) -> Unit,
     onToggleOrbMute: () -> Unit,
@@ -947,13 +942,21 @@ private fun HomeOrbContent(
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (showBatteryCard) {
+                Spacer(Modifier.height(6.dp))
+                BatteryOnboardingCard(
+                    onOpenSettings = onOpenBatterySettings,
+                    onDismiss = onDismissBatteryCard,
+                )
+            }
+
             if (compactHeight) {
                 Spacer(Modifier.height(6.dp))
             } else {
                 Spacer(Modifier.weight(0.40f))
             }
 
-            // Fixed-height orb viewport: vertical floating and touch morphing stay inside this box
+            // Fixed-height orb touch anchor: renders seamlessly on the unclipped full-screen crystal stage
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -961,10 +964,9 @@ private fun HomeOrbContent(
                     .testTag("living_orb"),
                 contentAlignment = Alignment.Center,
             ) {
-                LivingParticleOrb(
+                OrbTouchAnchor(
+                    controller = orbController,
                     activity = activity,
-                    audioAmplitude = audioAmplitude,
-                    lastSuccessPulseMs = lastSuccessPulseMs,
                     emotion = emotion,
                     interactive = orbInteractive,
                     onEmotionChanged = onEmotionChanged,
@@ -1106,9 +1108,9 @@ private fun AssistantPromptCopy(
         activity == SessionBus.Activity.Idle && emotion != OrbEmotion.Calm ->
             emotion.headline to emotion.subline
         activity == SessionBus.Activity.Idle -> if (hasCredentials) {
-            "Ready when you are." to "Tap, pet, spin, or double-tap the orb — or press mic to talk."
+            "Ready when you are." to "Tap, pet, spin, double-tap, or fling the crystals — or press mic."
         } else {
-            "Ready for offline or setup." to "Play with the orb, try local commands, or add a key in Settings."
+            "Ready for offline or setup." to "Play or fling the crystal orb, try local commands, or add a key."
         }
         activity == SessionBus.Activity.Connecting -> "Connecting to IRIS." to status
         activity == SessionBus.Activity.Listening -> "I'm listening." to "Speak naturally. I'm here."
@@ -1187,6 +1189,49 @@ private fun LatestTurnPreview(
 }
 
 @Composable
+private fun BatteryOnboardingCard(
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("battery_onboarding_card")
+            .clip(RoundedCornerShape(14.dp))
+            .background(IrisSurfaceElevated.copy(alpha = 0.85f))
+            .border(1.dp, IrisAmber.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+            .clickable(onClick = onOpenSettings)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = BatteryGuide.ONBOARDING_COPY,
+            color = IrisText,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("battery_card_dismiss"),
+            ) {
+                Text("Don't show again", color = IrisMuted, fontSize = 11.sp)
+            }
+            TextButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.testTag("battery_card_fix"),
+            ) {
+                Text("Fix now", color = IrisGreen, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
 private fun VoiceInteractionRow(
     running: Boolean,
     activity: SessionBus.Activity,
@@ -1194,7 +1239,9 @@ private fun VoiceInteractionRow(
     transcriptOpen: Boolean,
     hasMessages: Boolean,
     onFocusKeyboard: () -> Unit,
+    onOpenCamera: () -> Unit,
     onToggleVoice: () -> Unit,
+    onOpenScreenAsk: () -> Unit,
     onToggleTranscript: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1215,10 +1262,10 @@ private fun VoiceInteractionRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(34.dp)
-                .padding(horizontal = 56.dp),
+                .padding(horizontal = 108.dp),
         ) {
             val midY = size.height * 0.5f
-            val centerGap = 46.dp.toPx()
+            val centerGap = 44.dp.toPx()
             val leftEnd = (size.width * 0.5f - centerGap).coerceAtLeast(0f)
             val rightStart = (size.width * 0.5f + centerGap).coerceAtMost(size.width)
             val traceColor = IrisGreen.copy(alpha = if (isLiveAudio) 0.34f else 0.14f)
@@ -1244,22 +1291,45 @@ private fun VoiceInteractionRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Box(
-                modifier = Modifier
-                    .testTag("keyboard_button")
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(IrisSurface)
-                    .border(1.dp, IrisStroke, CircleShape)
-                    .clickable(onClick = onFocusKeyboard),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = IrisIcons.Keyboard,
-                    contentDescription = stringResource(R.string.action_focus_keyboard),
-                    tint = IrisMuted,
-                    modifier = Modifier.size(20.dp),
-                )
+                Box(
+                    modifier = Modifier
+                        .testTag("keyboard_button")
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(IrisSurface)
+                        .border(1.dp, IrisStroke, CircleShape)
+                        .clickable(onClick = onFocusKeyboard),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = IrisIcons.Keyboard,
+                        contentDescription = stringResource(R.string.action_focus_keyboard),
+                        tint = IrisMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .testTag("camera_button")
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(IrisSurface)
+                        .border(1.dp, IrisStroke, CircleShape)
+                        .clickable(onClick = onOpenCamera),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = IrisIcons.Camera,
+                        contentDescription = stringResource(R.string.action_camera_ask),
+                        tint = IrisMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
 
             val micRingColor by animateColorAsState(
@@ -1312,35 +1382,58 @@ private fun VoiceInteractionRow(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .testTag("transcript_toggle_button")
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(if (transcriptOpen) IrisGreenDeep.copy(alpha = 0.45f) else IrisSurface)
-                    .border(
-                        width = 1.dp,
-                        color = if (transcriptOpen) IrisGreen else IrisStroke,
-                        shape = CircleShape,
-                    )
-                    .clickable(onClick = onToggleTranscript),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = IrisIcons.Transcript,
-                    contentDescription = stringResource(R.string.action_toggle_transcript),
-                    tint = if (transcriptOpen) IrisGreen else IrisMuted,
-                    modifier = Modifier.size(20.dp),
-                )
-                if (hasMessages && !transcriptOpen) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(10.dp)
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(IrisGreen),
+                Box(
+                    modifier = Modifier
+                        .testTag("screen_ask_button")
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(IrisSurface)
+                        .border(1.dp, IrisStroke, CircleShape)
+                        .clickable(onClick = onOpenScreenAsk),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = IrisIcons.ScreenShare,
+                        contentDescription = stringResource(R.string.action_screen_ask),
+                        tint = IrisMuted,
+                        modifier = Modifier.size(20.dp),
                     )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .testTag("transcript_toggle_button")
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (transcriptOpen) IrisGreenDeep.copy(alpha = 0.45f) else IrisSurface)
+                        .border(
+                            width = 1.dp,
+                            color = if (transcriptOpen) IrisGreen else IrisStroke,
+                            shape = CircleShape,
+                        )
+                        .clickable(onClick = onToggleTranscript),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = IrisIcons.Transcript,
+                        contentDescription = stringResource(R.string.action_toggle_transcript),
+                        tint = if (transcriptOpen) IrisGreen else IrisMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    if (hasMessages && !transcriptOpen) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(IrisGreen),
+                        )
+                    }
                 }
             }
         }

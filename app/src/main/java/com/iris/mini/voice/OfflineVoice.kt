@@ -8,19 +8,22 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.iris.mini.data.Prefs
 import java.util.Locale
 
 /**
  * Offline voice: the platform recogniser in, the platform voice out, [LocalRouter] in between.
  *
- * Also powers emotion-tuned spoken playback for idle orb AI reactions with start/done hooks
- * so the 3D orb can shimmer softly while IRIS speaks. Must be created and used on the main thread.
+ * Respects [Prefs.voiceLanguage] (Auto / English / Hindi / Hinglish) for both offline STT
+ * and TTS, falling back cleanly to English if the device lacks a Hindi TTS pack.
  */
 class OfflineVoice(private val context: Context) {
 
+    private val prefs = Prefs(context)
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var notedFallbackOnce = false
     private var queuedSpeech: QueuedUtterance? = null
     private var onUtteranceStart: (() -> Unit)? = null
     private var onUtteranceDone: (() -> Unit)? = null
@@ -67,9 +70,10 @@ class OfflineVoice(private val context: Context) {
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
+        val tag = Prefs.offlineLanguageTag(prefs.voiceLanguage)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
             .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
@@ -101,6 +105,7 @@ class OfflineVoice(private val context: Context) {
             ensureTts()
             return
         }
+        applyTtsLanguage(engine)
         speakNow(engine, cleaned, pitch, rate, onStart, onDone)
     }
 
@@ -155,13 +160,29 @@ class OfflineVoice(private val context: Context) {
         return created
     }
 
+    private fun applyTtsLanguage(engine: TextToSpeech) {
+        val tag = Prefs.offlineLanguageTag(prefs.voiceLanguage)
+        val desired = Locale.forLanguageTag(tag)
+        val availability = runCatching { engine.setLanguage(desired) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (availability == TextToSpeech.LANG_MISSING_DATA ||
+            availability == TextToSpeech.LANG_NOT_SUPPORTED
+        ) {
+            runCatching { engine.setLanguage(Locale.ENGLISH) }
+            if (!notedFallbackOnce) {
+                notedFallbackOnce = true
+                SessionBus.note("Offline TTS voice for $tag is not installed — using English voice.")
+            }
+        }
+    }
+
     private fun ensureTts() {
         if (tts != null) return
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 runCatching {
                     val engine = tts ?: return@runCatching
-                    engine.language = Locale.ENGLISH
+                    applyTtsLanguage(engine)
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             onUtteranceStart?.invoke()

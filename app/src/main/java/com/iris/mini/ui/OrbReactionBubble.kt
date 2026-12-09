@@ -37,10 +37,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** UI state for IRIS's spoken emotional orb reactions. */
+/** UI state for IRIS's real Gemini Live neural voice orb reactions. */
 sealed interface OrbReactionState {
     data object Idle : OrbReactionState
-    data class Thinking(val emotion: OrbEmotion) : OrbReactionState
+    data class Connecting(
+        val emotion: OrbEmotion,
+        val label: String = "IRIS is feeling that…",
+    ) : OrbReactionState
     data class Speaking(
         val text: String,
         val emotion: OrbEmotion,
@@ -51,8 +54,8 @@ sealed interface OrbReactionState {
 }
 
 /**
- * Translucent, emotion-tinted AI speech bubble displayed beneath the orb when IRIS reacts
- * to physical touches or emotional chat messages, with a built-in mute/unmute toggle.
+ * Translucent, emotion-tinted Gemini Live voice bubble displayed beneath the orb when IRIS
+ * speaks aloud in neural audio, with a built-in mute/unmute toggle and quick Settings recovery.
  */
 @Composable
 fun OrbReactionBubble(
@@ -65,7 +68,7 @@ fun OrbReactionBubble(
     if (state is OrbReactionState.Idle) return
 
     val accent = when (state) {
-        is OrbReactionState.Thinking -> state.emotion.primaryColor
+        is OrbReactionState.Connecting -> state.emotion.primaryColor
         is OrbReactionState.Speaking -> state.emotion.primaryColor
         is OrbReactionState.NeedApiKey -> state.emotion.primaryColor
         is OrbReactionState.Error -> IrisError
@@ -88,18 +91,25 @@ fun OrbReactionBubble(
         label = "orbVoicePulseAlpha",
     )
 
+    val showSettingsCta = state is OrbReactionState.NeedApiKey || state is OrbReactionState.Error
+
     Row(
         modifier = modifier
             .fillMaxWidth()
             .testTag("orb_reaction_bubble")
             .clip(RoundedCornerShape(16.dp))
-            .background(IrisSurface.copy(alpha = 0.88f))
+            .background(IrisSurface.copy(alpha = 0.90f))
             .border(1.dp, borderColor, RoundedCornerShape(16.dp))
-            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            .padding(
+                start = 14.dp,
+                end = if (showSettingsCta) 10.dp else 4.dp,
+                top = 8.dp,
+                bottom = 8.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        val isAnimatedDot = state is OrbReactionState.Thinking ||
+        val isAnimatedDot = state is OrbReactionState.Connecting ||
             (state is OrbReactionState.Speaking && state.isPlayingAudio)
 
         Box(
@@ -119,8 +129,8 @@ fun OrbReactionBubble(
             label = "orbBubbleText",
         ) { current ->
             when (current) {
-                is OrbReactionState.Thinking -> Text(
-                    text = "IRIS is feeling that…",
+                is OrbReactionState.Connecting -> Text(
+                    text = current.label,
                     color = IrisMuted,
                     fontSize = 13.sp,
                     maxLines = 1,
@@ -139,7 +149,7 @@ fun OrbReactionBubble(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "Add your Gemini API key so IRIS can speak back.",
+                        text = "Add your Gemini API key so IRIS can speak in neural voice.",
                         color = IrisMuted,
                         fontSize = 12.sp,
                         lineHeight = 16.sp,
@@ -147,32 +157,62 @@ fun OrbReactionBubble(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    Text(
-                        text = "Settings",
-                        color = accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    Box(
                         modifier = Modifier
                             .testTag("orb_open_settings_hint")
                             .clip(RoundedCornerShape(50))
-                            .background(accent.copy(alpha = 0.14f))
+                            .background(accent.copy(alpha = 0.16f))
+                            .border(1.dp, accent.copy(alpha = 0.36f), RoundedCornerShape(50))
                             .clickable(onClick = onOpenSettings)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Settings",
+                            color = accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
-                is OrbReactionState.Error -> Text(
-                    text = current.message,
-                    color = IrisError,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                is OrbReactionState.Error -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = current.message,
+                        color = IrisError,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("orb_error_message"),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .testTag("orb_error_fix_settings")
+                            .clip(RoundedCornerShape(50))
+                            .background(IrisError.copy(alpha = 0.14f))
+                            .border(1.dp, IrisError.copy(alpha = 0.40f), RoundedCornerShape(50))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Fix in Settings",
+                            color = IrisError,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
                 OrbReactionState.Idle -> Unit
             }
         }
 
-        if (state !is OrbReactionState.NeedApiKey) {
+        if (!showSettingsCta) {
             Box(
                 modifier = Modifier
                     .testTag("orb_voice_mute_button")
@@ -183,7 +223,7 @@ fun OrbReactionBubble(
             ) {
                 Icon(
                     imageVector = if (muted) IrisIcons.VolumeOff else IrisIcons.VolumeOn,
-                    contentDescription = if (muted) "Unmute orb voice" else "Mute orb voice",
+                    contentDescription = if (muted) "Unmute Gemini orb voice" else "Mute Gemini orb voice",
                     tint = if (muted) IrisDisabled else accent,
                     modifier = Modifier.size(18.dp),
                 )

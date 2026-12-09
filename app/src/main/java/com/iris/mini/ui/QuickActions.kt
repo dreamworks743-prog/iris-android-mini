@@ -226,6 +226,10 @@ fun QuickActionSheet(
     action: QuickActionType,
     onDismiss: () -> Unit,
     onOpenPowers: () -> Unit,
+    onOpenRoutines: () -> Unit,
+    onOpenScreenAsk: () -> Unit,
+    wakeWordActive: Boolean,
+    onToggleWakeWord: () -> Unit,
     onToolResult: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -306,9 +310,21 @@ fun QuickActionSheet(
                 QuickActionType.QuickTools -> QuickToolsContent(
                     workspaceLabel = Workspace.label(context),
                     hasWorkspace = Workspace.isSet(context),
+                    wakeWordActive = wakeWordActive,
                     onOpenPowers = {
                         onDismiss()
                         onOpenPowers()
+                    },
+                    onOpenRoutines = {
+                        onDismiss()
+                        onOpenRoutines()
+                    },
+                    onOpenScreenAsk = {
+                        onDismiss()
+                        onOpenScreenAsk()
+                    },
+                    onToggleWakeWord = {
+                        onToggleWakeWord()
                     },
                     onCheckTime = { runTool("get_time") },
                     onListFiles = { runTool("list_files") },
@@ -563,7 +579,11 @@ private fun RememberContent(
 private fun QuickToolsContent(
     workspaceLabel: String,
     hasWorkspace: Boolean,
+    wakeWordActive: Boolean,
     onOpenPowers: () -> Unit,
+    onOpenRoutines: () -> Unit,
+    onOpenScreenAsk: () -> Unit,
+    onToggleWakeWord: () -> Unit,
     onCheckTime: () -> String,
     onListFiles: () -> String,
     onMediaAction: (String) -> String,
@@ -574,7 +594,7 @@ private fun QuickToolsContent(
 
     Text("Quick Tools", color = IrisText, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
     Text(
-        text = "Run built-in device tools, workspace listings, or the 108 QuickJS skills library.",
+        text = "Run built-in device tools, routines, screen reading, or the 108 QuickJS skills library.",
         color = IrisMuted,
         fontSize = 12.sp,
     )
@@ -592,6 +612,58 @@ private fun QuickToolsContent(
         ),
     ) {
         Text("Open 108 Skills Library (QuickJS)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedButton(
+            onClick = onOpenRoutines,
+            modifier = Modifier
+                .weight(1f)
+                .height(46.dp)
+                .testTag("quick_tools_routines_button"),
+            shape = RoundedCornerShape(12.dp),
+            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(brush = SolidColor(IrisGreen)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisGreen),
+        ) {
+            Text("Routines", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        OutlinedButton(
+            onClick = onOpenScreenAsk,
+            modifier = Modifier
+                .weight(1f)
+                .height(46.dp)
+                .testTag("quick_tools_screen_ask_button"),
+            shape = RoundedCornerShape(12.dp),
+            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(brush = SolidColor(IrisStrokeBright)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisText),
+        ) {
+            Text("Read Screen", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+
+    OutlinedButton(
+        onClick = onToggleWakeWord,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .testTag("quick_tools_wake_word_button"),
+        shape = RoundedCornerShape(12.dp),
+        border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+            brush = SolidColor(if (wakeWordActive) IrisGreen else IrisStroke),
+        ),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = if (wakeWordActive) IrisGreen else IrisMuted,
+        ),
+    ) {
+        Text(
+            text = if (wakeWordActive) "Hey IRIS Wake Word: ON (tap to stop)" else "Hey IRIS Wake Word: OFF",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
     }
 
     Row(

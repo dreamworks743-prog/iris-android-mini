@@ -27,6 +27,9 @@ class GeminiLiveClient(
     private val toolDeclarations: JSONArray,
     private val resumptionHandle: String? = null,
     private val serverUrl: String = "",
+    private val languageCode: String? = null,
+    private val enableInputTranscription: Boolean = true,
+    private val enableOutputTranscription: Boolean = true,
     private val callbacks: Callbacks,
 ) {
 
@@ -61,7 +64,7 @@ class GeminiLiveClient(
     private val listener = object : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            Log.i(TAG, "socket open")
+            Log.i(TAG, "socket open (model=$model voice=$voice lang=${languageCode ?: "auto"})")
             callbacks.onOpen()
             webSocket.send(setupFrame().toString())
         }
@@ -78,18 +81,28 @@ class GeminiLiveClient(
             if (closed) return
             closed = true
             ready = false
-            Log.e(TAG, "socket failure: ${t.message} http=${response?.code}", t)
-            callbacks.onClosed(response?.code ?: -1, null, t.message ?: "connection failed")
+            val body = runCatching { response?.body?.string() }.getOrNull()
+            val formatted = formatFailure(
+                httpCode = response?.code,
+                responseBody = body,
+                throwableMessage = t.message ?: t.javaClass.simpleName,
+                apiKey = apiKey,
+            )
+            Log.e(TAG, "socket failure: $formatted")
+            callbacks.onClosed(response?.code ?: -1, null, formatted)
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (closed) return
             closed = true
             ready = false
-            Log.i(TAG, "socket closed $code $reason")
-            callbacks.onClosed(code, reason, null)
+            val safeReason = redactSecret(reason, apiKey)
+            Log.i(TAG, "socket closed $code $safeReason")
+            callbacks.onClosed(code, safeReason.ifBlank { null }, null)
         }
     }
+
+    fun isReady(): Boolean = ready && !closed
 
     fun connect() {
         val request = Request.Builder().url(endpoint()).build()
@@ -97,13 +110,13 @@ class GeminiLiveClient(
     }
 
     /**
-     * Either the relay (no key on the device) or Google directly (development only).
+     * Either the relay (no key on the device) or Google directly (user's Settings API key).
      * A bare host is accepted and given the right scheme.
      */
     private fun endpoint(): String {
         val base = serverUrl.trim().trimEnd('/')
         if (base.isBlank()) {
-            return "$ENDPOINT?key=${URLEncoder.encode(apiKey, "UTF-8")}"
+            return "$ENDPOINT?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}"
         }
         val wsBase = when {
             base.startsWith("wss://") || base.startsWith("ws://") -> base
@@ -128,7 +141,7 @@ class GeminiLiveClient(
         socket?.send(frame.toString())
     }
 
-    /** Typed turn — used by the debug text field and by emulators with no microphone. */
+    /** Typed turn — used for orb touch cues, idle chat, and emulators with no microphone. */
     fun sendText(text: String) {
         if (!ready || text.isBlank()) return
         val turn = JSONObject()
@@ -143,7 +156,35 @@ class GeminiLiveClient(
         socket?.send(frame.toString())
     }
 
+    /** F4 / F12 — Sends a single JPEG image plus optional question text to Gemini Live. */
+    fun sendImage(jpeg: ByteArray, mime: String = "image/jpeg", prompt: String? = null) {
+        if (!ready || jpeg.isEmpty()) return
+        val encoded = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val question = prompt?.trim().orEmpty().ifBlank { "What is this?" }
+        val parts = JSONArray()
+            .put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", mime)
+                        .put("data", encoded),
+                ),
+            )
+            .put(JSONObject().put("text", question))
+        val turn = JSONObject()
+            .put("role", "user")
+            .put("parts", parts)
+        val frame = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put("turns", JSONArray().put(turn))
+                .put("turnComplete", true),
+        )
+        socket?.send(frame.toString())
+    }
+
     fun sendToolResponse(id: String, name: String, result: String) {
+        if (closed) return
         val responses = JSONArray().put(
             JSONObject()
                 .put("id", id)
@@ -162,24 +203,35 @@ class GeminiLiveClient(
     }
 
     private fun setupFrame(): JSONObject {
+        val speechConfig = JSONObject().put(
+            "voiceConfig",
+            JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)),
+        )
+        if (!languageCode.isNullOrBlank()) {
+            speechConfig.put("languageCode", languageCode)
+        }
+
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
-            .put(
-                "speechConfig",
-                JSONObject().put(
-                    "voiceConfig",
-                    JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)),
-                ),
-            )
+            .put("speechConfig", speechConfig)
 
         val setup = JSONObject()
-                .put("model", if (model.startsWith("models/")) model else "models/$model")
-                .put("generationConfig", generationConfig)
-                .put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))),
-                )
-            .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", toolDeclarations)))
+            .put("model", if (model.startsWith("models/")) model else "models/$model")
+            .put("generationConfig", generationConfig)
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))),
+            )
+
+        if (toolDeclarations.length() > 0) {
+            setup.put("tools", JSONArray().put(JSONObject().put("functionDeclarations", toolDeclarations)))
+        }
+        if (enableInputTranscription) {
+            setup.put("inputAudioTranscription", JSONObject())
+        }
+        if (enableOutputTranscription) {
+            setup.put("outputAudioTranscription", JSONObject())
+        }
 
         // Ask the server to let us resume this conversation after a dropped socket.
         if (!resumptionHandle.isNullOrBlank()) {
@@ -203,13 +255,28 @@ class GeminiLiveClient(
             return
         }
 
+        root.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message").ifBlank { err.toString() }
+            val code = err.optInt("code", -1)
+            Log.e(TAG, "server error frame ($code): $msg")
+            if (!closed) {
+                closed = true
+                ready = false
+                callbacks.onClosed(code, null, redactSecret(msg, apiKey))
+            }
+            return
+        }
+
         root.optJSONObject("serverContent")?.let { content ->
             content.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
                 for (i in 0 until parts.length()) {
-                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                    val data = inline.optString("data")
-                    if (data.isNotEmpty()) {
-                        runCatching { callbacks.onAudio(Base64.decode(data, Base64.DEFAULT)) }
+                    val part = parts.optJSONObject(i) ?: continue
+                    val inline = part.optJSONObject("inlineData")
+                    if (inline != null) {
+                        val data = inline.optString("data")
+                        if (data.isNotEmpty()) {
+                            runCatching { callbacks.onAudio(Base64.decode(data, Base64.DEFAULT)) }
+                        }
                     }
                 }
             }
@@ -251,5 +318,69 @@ class GeminiLiveClient(
         private const val TAG = "IrisLive"
         private const val ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+        internal fun redactSecret(text: String, secret: String): String {
+            val clean = secret.trim()
+            if (clean.isEmpty()) return text
+            val encoded = runCatching { URLEncoder.encode(clean, "UTF-8") }.getOrDefault(clean)
+            return text
+                .replace(clean, "[REDACTED]")
+                .replace(encoded, "[REDACTED]")
+        }
+
+        internal fun extractJsonErrorMessage(rawBody: String?): String? {
+            if (rawBody.isNullOrBlank()) return null
+            // Pure regex fallback works both on Android and JVM unit tests where org.json stubs return defaults
+            val regex = Regex("\"message\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
+            val match = regex.find(rawBody)?.groupValues?.getOrNull(1)
+            if (!match.isNullOrBlank()) {
+                return match.replace("\\\"", "\"").replace("\\n", " ").trim()
+            }
+            return runCatching {
+                JSONObject(rawBody).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+
+        internal fun formatFailure(
+            httpCode: Int?,
+            responseBody: String?,
+            throwableMessage: String?,
+            apiKey: String,
+        ): String {
+            val apiError = extractJsonErrorMessage(responseBody)
+            val raw = when {
+                httpCode != null && !apiError.isNullOrBlank() -> "Gemini HTTP $httpCode: $apiError"
+                httpCode != null && !throwableMessage.isNullOrBlank() -> "Gemini HTTP $httpCode: $throwableMessage"
+                httpCode != null -> "Gemini HTTP $httpCode"
+                !apiError.isNullOrBlank() -> apiError
+                !throwableMessage.isNullOrBlank() -> throwableMessage
+                else -> "Gemini Live connection failed."
+            }
+            return redactSecret(raw, apiKey)
+        }
+
+        /** Pure JVM-safe builder mirroring the `speechConfig` section of `setupFrame()`. */
+        internal fun buildSetupSpeechConfigJson(voice: String, languageCode: String?): String {
+            val langPart = if (!languageCode.isNullOrBlank()) {
+                ""","languageCode":"${escapeJson(languageCode)}""""
+            } else {
+                ""
+            }
+            return """{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"${escapeJson(voice)}"}}$langPart}"""
+        }
+
+        /** Pure JVM-safe builder mirroring the `clientContent` JSON emitted by `sendImage()`. */
+        internal fun buildImagePayloadJson(
+            jpeg: ByteArray,
+            mime: String = "image/jpeg",
+            prompt: String? = null,
+        ): String {
+            val encoded = java.util.Base64.getEncoder().encodeToString(jpeg)
+            val question = prompt?.trim().orEmpty().ifBlank { "What is this?" }
+            return """{"clientContent":{"turns":[{"role":"user","parts":[{"inlineData":{"mimeType":"${escapeJson(mime)}","data":"$encoded"}},{"text":"${escapeJson(question)}"}]}],"turnComplete":true}}"""
+        }
+
+        private fun escapeJson(value: String): String =
+            value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
     }
 }

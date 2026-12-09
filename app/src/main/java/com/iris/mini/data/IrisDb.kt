@@ -39,10 +39,63 @@ class IrisDb private constructor(context: Context) :
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX idx_audit_ts ON audit(ts)")
+        createTranscriptTables(db)
+        createRoutineTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // v1 is the first schema. Future migrations go here, never a drop.
+        // Non-destructive incremental migrations — never drop user tables.
+        if (oldVersion < 2) {
+            createTranscriptTables(db)
+        }
+        if (oldVersion < 3) {
+            createRoutineTables(db)
+        }
+    }
+
+    private fun createTranscriptTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS transcript (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_transcript_ts ON transcript(ts)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_transcript_text ON transcript(text)")
+    }
+
+    private fun createRoutineTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS routine (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                hour INTEGER,
+                minute INTEGER,
+                days_mask INTEGER DEFAULT 127,
+                enabled INTEGER DEFAULT 1,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS routine_step (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                routine_id INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                tool TEXT NOT NULL,
+                args TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_routine_step_rid ON routine_step(routine_id, position)")
     }
 
     fun insertAudit(ts: Long, tool: String, args: String, result: String, status: String) {
@@ -70,7 +123,7 @@ class IrisDb private constructor(context: Context) :
 
     companion object {
         private const val NAME = "iris.db"
-        private const val VERSION = 1
+        private const val VERSION = 3
 
         @Volatile
         private var instance: IrisDb? = null

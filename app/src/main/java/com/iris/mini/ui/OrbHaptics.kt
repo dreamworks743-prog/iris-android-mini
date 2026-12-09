@@ -75,6 +75,22 @@ class OrbHaptics(context: Context) {
         )
     }
 
+    /** Crisp crystalline wall impact followed by cascading micro-shard scatter ticks. */
+    fun playCrystalShatter() {
+        playWaveform(
+            timings = longArrayOf(0, 32, 22, 18, 28, 14, 34, 10),
+            amplitudes = intArrayOf(0, 235, 0, 150, 0, 96, 0, 58),
+        )
+    }
+
+    /** Warm rising magnetic pull ending in a clean crystal lock-in tick as the orb reforms. */
+    fun playCrystalReform() {
+        playWaveform(
+            timings = longArrayOf(0, 28, 30, 38, 22, 24),
+            amplitudes = intArrayOf(0, 62, 0, 118, 0, 195),
+        )
+    }
+
     fun cancel() {
         runCatching { vibrator?.cancel() }
     }

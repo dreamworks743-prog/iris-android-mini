@@ -1,25 +1,30 @@
 package com.iris.mini.tools
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Phase 3: the things a phone can do that a laptop cannot.
+ * Phase 3 + Feature Upgrade platform intents: alarms, timers, contacts, calls, SMS drafts,
+ * WhatsApp handoff, turn-by-turn navigation, calendar read/create, volume, media, settings.
  *
- * Everything here is an intent or an AudioManager call — no new libraries. Calls and
- * messages resolve a contact name, then hand off to the system dialer / messaging app with
- * the fields prefilled, so the user always makes the final tap. That is also what keeps the
- * app inside Play's SMS and call-log policy (plan section 5.3).
+ * Everything here is an intent, ContentResolver query, or AudioManager call — zero new libraries.
+ * Outbound messages and calendar creation hand off to the system app so the user confirms inside it.
  */
 class DeviceTools(private val context: Context) {
 
@@ -99,6 +104,159 @@ class DeviceTools(private val context: Context) {
             .putExtra("sms_body", body)
 
         return launch(intent, "Drafted a message to $number — the user sends it.")
+    }
+
+    /** F5 — Opens WhatsApp prefilled to a contact or phone number so the user taps send. */
+    fun sendWhatsApp(rawName: String, message: String): ToolResult {
+        val name = rawName.trim()
+        if (name.isEmpty()) return fail("Who should I WhatsApp?")
+
+        val (displayName, rawNumber) = if (name.any { it.isDigit() }) {
+            name to name
+        } else {
+            if (!has(Manifest.permission.READ_CONTACTS)) {
+                return fail("I need contacts access to look up \"$name\". Enable it in Settings → Permissions.")
+            }
+            val found = lookup(name) ?: return fail("No contact called \"$name\" found.")
+            found.first to found.second
+        }
+
+        val normalized = normalizeToE164(rawNumber)
+            ?: return fail("Could not format a valid phone number for \"$displayName\".")
+        val uri = Uri.parse(buildWhatsAppUrl(normalized, message))
+
+        val attempts = listOf(
+            Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp"),
+            Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp.w4b"),
+            Intent(Intent.ACTION_VIEW, uri),
+        )
+        for (intent in attempts) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.startActivity(intent)
+                return ToolResult(true, "Opened WhatsApp for $displayName — press send.")
+            } catch (_: ActivityNotFoundException) {
+                continue
+            } catch (_: SecurityException) {
+                continue
+            }
+        }
+        return fail("WhatsApp is not installed and no browser is available on this phone.")
+    }
+
+    /** F6 — Opens turn-by-turn navigation in Maps, falling back to a universal geo: intent. */
+    fun navigateTo(place: String): ToolResult {
+        val cleaned = place.trim()
+        if (cleaned.isEmpty()) return fail("Where would you like to navigate?")
+
+        val spec = buildNavigationSpec(cleaned)
+        if (spec.isCoordinates) {
+            val geoIntent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.primaryUri))
+            return launch(geoIntent, "Opening navigation to $cleaned.")
+        }
+
+        val mapsIntent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.primaryUri))
+            .setPackage("com.google.android.apps.maps")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(mapsIntent)
+            return ToolResult(true, "Opening navigation to $cleaned.")
+        } catch (_: ActivityNotFoundException) {
+            // Fall back to universal geo: URI below
+        } catch (_: SecurityException) {
+            // Fall back to universal geo: URI below
+        }
+
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.fallbackUri))
+        return launch(fallbackIntent, "Opening navigation to $cleaned.")
+    }
+
+    /** F7 — Reads upcoming calendar events for the next [daysAhead] days (requires READ_CALENDAR). */
+    fun readCalendar(daysAhead: Int = 1): ToolResult {
+        if (!has(Manifest.permission.READ_CALENDAR)) {
+            return fail("I need calendar access. You can grant it in Settings.")
+        }
+        val days = daysAhead.coerceIn(1, 30)
+        val now = System.currentTimeMillis()
+        val end = now + days * 24L * 60L * 60L * 1000L
+
+        val projection = arrayOf(
+            CalendarContract.Events.TITLE,
+            CalendarContract.Events.DTSTART,
+            CalendarContract.Events.DTEND,
+            CalendarContract.Events.EVENT_LOCATION,
+        )
+        val selection = "${CalendarContract.Events.DTSTART} >= ? AND ${CalendarContract.Events.DTSTART} <= ?"
+        val selectionArgs = arrayOf(now.toString(), end.toString())
+        val sortOrder = "${CalendarContract.Events.DTSTART} ASC"
+
+        val rows = mutableListOf<String>()
+        val queryError = runCatching {
+            context.contentResolver.query(
+                CalendarContract.Events.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder,
+            )?.use { cursor ->
+                while (cursor.moveToNext() && rows.size < MAX_CALENDAR_ROWS) {
+                    val title = cursor.getString(0)?.trim().orEmpty().ifBlank { "Untitled event" }
+                    val startMs = cursor.getLong(1)
+                    val location = cursor.getString(3)?.trim().orEmpty()
+                    rows += formatCalendarEvent(title, startMs, location)
+                }
+            }
+        }.exceptionOrNull()
+
+        if (queryError != null) {
+            return fail("Could not read your calendar (${queryError.javaClass.simpleName}).")
+        }
+        if (rows.isEmpty()) {
+            val window = if (days == 1) "day" else "$days days"
+            return ToolResult(true, "Your calendar is clear for the next $window.")
+        }
+        return ToolResult(true, "Upcoming events:\n" + rows.joinToString("\n"))
+    }
+
+    /** F7 — Opens the user's calendar app prefilled via ACTION_INSERT (no WRITE_CALENDAR needed). */
+    fun createEvent(
+        title: String,
+        startIso: String,
+        minutes: Int = 60,
+        location: String = "",
+    ): ToolResult {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return fail("What should I call the event?")
+
+        val startMillis = parseEventStartMillis(startIso)
+            ?: return fail("I could not parse \"$startIso\". Use YYYY-MM-DD HH:MM or ISO format.")
+
+        val now = System.currentTimeMillis()
+        if (startMillis < now - 60_000L) {
+            return fail("That event time is in the past. Please choose a future date and time.")
+        }
+
+        val durationMinutes = minutes.coerceIn(5, 24 * 60)
+        val endMillis = startMillis + durationMinutes * 60_000L
+
+        val intent = Intent(Intent.ACTION_INSERT)
+            .setData(CalendarContract.Events.CONTENT_URI)
+            .putExtra(CalendarContract.Events.TITLE, cleanTitle)
+            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
+            .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+        if (location.isNotBlank()) {
+            intent.putExtra(CalendarContract.Events.EVENT_LOCATION, location.trim())
+        }
+
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            context.startActivity(intent)
+            ToolResult(true, "Opened your calendar to save \"$cleanTitle\".")
+        } catch (_: ActivityNotFoundException) {
+            fail("no calendar app found.")
+        } catch (t: Throwable) {
+            fail("Could not open calendar (${t.javaClass.simpleName}).")
+        }
     }
 
     fun setVolume(level: String): ToolResult {
@@ -224,6 +382,128 @@ class DeviceTools(private val context: Context) {
             minutes == 0 -> "$rest seconds"
             rest == 0 -> "$minutes minutes"
             else -> "$minutes minutes $rest seconds"
+        }
+    }
+
+    companion object {
+        const val DEFAULT_COUNTRY_CODE = "+91"
+        private const val MAX_CALENDAR_ROWS = 10
+
+        private val COORDS_REGEX = Regex("""^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$""")
+
+        private val EVENT_DATE_FORMATS = listOf(
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss", Locale.ENGLISH),
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm", Locale.ENGLISH),
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH),
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ENGLISH),
+            DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm", Locale.ENGLISH),
+        )
+
+        data class NavigationSpec(
+            val isCoordinates: Boolean,
+            val primaryUri: String,
+            val fallbackUri: String,
+        )
+
+        /**
+         * Normalises a phone string to E.164 (e.g. "+919876543210").
+         * Strips spaces/dashes/parens, drops leading 0s, and prefixes [defaultCountryCode]
+         * when a 10-digit local number is supplied.
+         */
+        fun normalizeToE164(
+            raw: String,
+            defaultCountryCode: String = DEFAULT_COUNTRY_CODE,
+        ): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val hasLeadingPlus = trimmed.startsWith("+")
+            val digits = trimmed.filter { it.isDigit() }
+            if (digits.length < 7) return null
+
+            val normalized = when {
+                hasLeadingPlus -> "+$digits"
+                digits.startsWith("00") && digits.length > 9 -> "+${digits.drop(2)}"
+                else -> {
+                    val noZero = digits.trimStart('0')
+                    when {
+                        noZero.length == 10 -> "$defaultCountryCode$noZero"
+                        noZero.length in 11..15 -> "+$noZero"
+                        else -> return null
+                    }
+                }
+            }
+            return normalized
+        }
+
+        /** Pure JVM-safe URL builder for WhatsApp `wa.me` links. */
+        fun buildWhatsAppUrl(e164Number: String, message: String): String {
+            val bare = e164Number.removePrefix("+").filter { it.isDigit() }
+            val encodedText = java.net.URLEncoder.encode(message.trim(), "UTF-8").replace("+", "%20")
+            return "https://wa.me/$bare?text=$encodedText"
+        }
+
+        /** Pure JVM-safe URI builder for coordinate or place-name turn-by-turn navigation. */
+        fun buildNavigationSpec(place: String): NavigationSpec {
+            val cleaned = place.trim()
+            val match = COORDS_REGEX.matchEntire(cleaned)
+            if (match != null) {
+                val lat = match.groupValues[1]
+                val lon = match.groupValues[2]
+                val uri = "geo:$lat,$lon?q=$lat,$lon(Destination)"
+                return NavigationSpec(isCoordinates = true, primaryUri = uri, fallbackUri = uri)
+            }
+            val encoded = java.net.URLEncoder.encode(cleaned, "UTF-8").replace("+", "%20")
+            return NavigationSpec(
+                isCoordinates = false,
+                primaryUri = "google.navigation:q=$encoded",
+                fallbackUri = "geo:0,0?q=$encoded",
+            )
+        }
+
+        /** Parses ISO (`2026-12-12T16:00`), `yyyy-MM-dd HH:mm`, or `dd/MM/yyyy HH:mm` into epoch millis. */
+        fun parseEventStartMillis(
+            raw: String,
+            zoneId: ZoneId = ZoneId.systemDefault(),
+        ): Long? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            // Accept instant timestamps with explicit offset/Z too
+            runCatching { return Instant.parse(trimmed).toEpochMilli() }
+            for (fmt in EVENT_DATE_FORMATS) {
+                val parsed = runCatching { LocalDateTime.parse(trimmed, fmt) }.getOrNull()
+                if (parsed != null) {
+                    return parsed.atZone(zoneId).toInstant().toEpochMilli()
+                }
+            }
+            return null
+        }
+
+        /** Formats a calendar row like `"• 14:30 — Project review (Conference room)"`. */
+        fun formatCalendarEvent(
+            title: String,
+            startMillis: Long,
+            location: String = "",
+            zoneId: ZoneId = ZoneId.systemDefault(),
+        ): String {
+            val time = Instant.ofEpochMilli(startMillis)
+                .atZone(zoneId)
+                .format(DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH))
+            val locSuffix = if (location.isNotBlank()) " (${location.trim()})" else ""
+            return "• $time — $title$locSuffix"
+        }
+
+        /** Human-readable confirmation summary for `create_event`. */
+        fun formatEventConfirmation(title: String, startIso: String, minutes: Int): String {
+            val startMs = parseEventStartMillis(startIso)
+            val whenText = if (startMs != null) {
+                Instant.ofEpochMilli(startMs)
+                    .atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("d MMM 'at' HH:mm", Locale.ENGLISH))
+            } else {
+                startIso.ifBlank { "the requested time" }
+            }
+            val dur = if (minutes > 0) minutes else 60
+            return "Create a $dur-minute event '$title' on $whenText"
         }
     }
 }

@@ -416,4 +416,86 @@ object IrisIcons {
             }
         }
     }
+
+    val Camera: ImageVector by lazy {
+        lineIcon("IrisCamera") {
+            path(
+                stroke = stroke,
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 8f)
+                horizontalLineTo(7.5f)
+                lineTo(9.2f, 5.5f)
+                horizontalLineTo(14.8f)
+                lineTo(16.5f, 8f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 8f, 22f, 8.9f, 22f, 10f)
+                verticalLineTo(18f)
+                curveTo(22f, 19.1f, 21.1f, 20f, 20f, 20f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 20f, 2f, 19.1f, 2f, 18f)
+                verticalLineTo(10f)
+                curveTo(2f, 8.9f, 2.9f, 8f, 4f, 8f)
+                close()
+                moveTo(12f, 10.5f)
+                curveTo(10.07f, 10.5f, 8.5f, 12.07f, 8.5f, 14f)
+                curveTo(8.5f, 15.93f, 10.07f, 17.5f, 12f, 17.5f)
+                curveTo(13.93f, 17.5f, 15.5f, 15.93f, 15.5f, 14f)
+                curveTo(15.5f, 12.07f, 13.93f, 10.5f, 12f, 10.5f)
+                close()
+            }
+        }
+    }
+
+    val ScreenShare: ImageVector by lazy {
+        lineIcon("IrisScreenShare") {
+            path(
+                stroke = stroke,
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 5f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 5f, 22f, 5.9f, 22f, 7f)
+                verticalLineTo(15.5f)
+                curveTo(22f, 16.6f, 21.1f, 17.5f, 20f, 17.5f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 17.5f, 2f, 16.6f, 2f, 15.5f)
+                verticalLineTo(7f)
+                curveTo(2f, 5.9f, 2.9f, 5f, 4f, 5f)
+                close()
+                moveTo(8f, 20.5f)
+                horizontalLineTo(16f)
+                moveTo(12f, 14f)
+                verticalLineTo(8.5f)
+                moveTo(9.2f, 11.2f)
+                lineTo(12f, 8.5f)
+                lineTo(14.8f, 11.2f)
+            }
+        }
+    }
+
+    val Routines: ImageVector by lazy {
+        lineIcon("IrisRoutines") {
+            path(
+                stroke = stroke,
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 4f)
+                curveTo(7.58f, 4f, 4f, 7.58f, 4f, 12f)
+                curveTo(4f, 16.42f, 7.58f, 20f, 12f, 20f)
+                curveTo(16.42f, 20f, 20f, 16.42f, 20f, 12f)
+                curveTo(20f, 7.58f, 16.42f, 4f, 12f, 4f)
+                close()
+                moveTo(12f, 7.5f)
+                verticalLineTo(12f)
+                lineTo(15.2f, 13.8f)
+            }
+        }
+    }
 }

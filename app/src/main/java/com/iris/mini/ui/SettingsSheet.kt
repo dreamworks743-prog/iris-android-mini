@@ -54,23 +54,35 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import android.content.ClipData
+import android.content.ClipboardManager
 import com.iris.mini.BuildConfig
+import com.iris.mini.data.CrashReporter
 import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
+import com.iris.mini.tools.BatteryGuide
 import com.iris.mini.tools.Workspace
+import com.iris.mini.voice.GeminiLiveModels
 import com.iris.mini.voice.SessionBus
+import com.iris.mini.voice.WakeWordService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.URLEncoder
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 private sealed class ConnectionTestUi {
     data object Idle : ConnectionTestUi()
     data object Testing : ConnectionTestUi()
-    data class Success(val message: String) : ConnectionTestUi()
+    data class Success(
+        val message: String,
+        val liveModels: List<String> = emptyList(),
+    ) : ConnectionTestUi()
     data class Failure(val message: String) : ConnectionTestUi()
 }
 
@@ -107,12 +119,22 @@ fun SettingsSheet(
     var model by remember { mutableStateOf(prefs.model) }
     var serverUrl by remember { mutableStateOf(prefs.serverUrl) }
     var voice by remember { mutableStateOf(prefs.voice) }
+    var voiceLanguage by remember { mutableStateOf(prefs.voiceLanguage) }
     var confirmWrites by remember { mutableStateOf(prefs.confirmWrites) }
+    var wakeWordEnabled by remember { mutableStateOf(prefs.wakeWordEnabled) }
+    var wakeWordChargingOnly by remember { mutableStateOf(prefs.wakeWordChargingOnly) }
+    var crashUploadEnabled by remember { mutableStateOf(prefs.crashUploadEnabled) }
+    var crashCopyNote by remember { mutableStateOf<String?>(null) }
     var testState by remember { mutableStateOf<ConnectionTestUi>(ConnectionTestUi.Idle) }
     var memoryCount by remember { mutableIntStateOf(Memory.load(context).size) }
 
     val contactsGranted = isPermissionGranted(context, Manifest.permission.READ_CONTACTS)
     val callsGranted = isPermissionGranted(context, Manifest.permission.CALL_PHONE)
+    val calendarGranted = isPermissionGranted(context, Manifest.permission.READ_CALENDAR)
+    val cameraGranted = isPermissionGranted(context, Manifest.permission.CAMERA)
+    val batteryAllowed = remember(context) { BatteryGuide.isIgnoringBatteryOptimizations(context) }
+    val lastCrashTs = remember(context) { CrashReporter.lastCrashTimestamp(context) }
+    val crashTimeFmt = remember { DateTimeFormatter.ofPattern("dd MMM, HH:mm", Locale.ENGLISH) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -312,6 +334,51 @@ fun SettingsSheet(
                             fontSize = 12.sp,
                             modifier = Modifier.testTag("settings_test_result"),
                         )
+                        if (result.liveModels.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Available Live voice models on your key (tap to use):",
+                                    color = IrisMuted,
+                                    fontSize = 11.sp,
+                                )
+                                result.liveModels.take(4).forEach { liveModel ->
+                                    val selected = model.trim().equals(liveModel, ignoreCase = true)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                if (selected) IrisGreenDeep.copy(alpha = 0.45f) else IrisBackground,
+                                            )
+                                            .border(
+                                                width = 1.dp,
+                                                color = if (selected) IrisGreen else IrisStroke,
+                                                shape = RoundedCornerShape(10.dp),
+                                            )
+                                            .clickable { model = liveModel }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = liveModel,
+                                            color = if (selected) IrisText else IrisMuted,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (selected) {
+                                            Icon(
+                                                imageVector = IrisIcons.Check,
+                                                contentDescription = "Selected model",
+                                                tint = IrisGreen,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     is ConnectionTestUi.Failure -> {
                         Text(
@@ -325,48 +392,107 @@ fun SettingsSheet(
                 }
             }
 
-            // Voice Selection Group
-            SettingsSectionCard(title = "VOICE") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Prefs.VOICES.forEach { name ->
-                        val selected = voice == name
+            // Voice Selection Group (verified Gemini Live neural voices in a clean 2x2 grid)
+            SettingsSectionCard(title = "GEMINI NEURAL VOICE") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Prefs.VOICES.chunked(2).forEach { rowVoices ->
                         Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (selected) IrisGreenDeep.copy(alpha = 0.55f) else IrisBackground)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) IrisGreen else IrisStroke,
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                                .clickable { voice = name }
-                                .testTag("settings_voice_${name.lowercase()}")
-                                .padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (selected) {
-                                Icon(
-                                    imageVector = IrisIcons.Check,
-                                    contentDescription = null,
-                                    tint = IrisGreen,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
+                            rowVoices.forEach { name ->
+                                val selected = voice.equals(name, ignoreCase = true)
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) IrisGreenDeep.copy(alpha = 0.55f) else IrisBackground)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selected) IrisGreen else IrisStroke,
+                                            shape = RoundedCornerShape(12.dp),
+                                        )
+                                        .clickable { voice = name }
+                                        .testTag("settings_voice_${name.lowercase()}")
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = IrisIcons.Check,
+                                            contentDescription = null,
+                                            tint = IrisGreen,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = name,
+                                        color = if (selected) IrisText else IrisMuted,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                }
                             }
-                            Text(
-                                text = name,
-                                color = if (selected) IrisText else IrisMuted,
-                                fontSize = 14.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            )
                         }
                     }
+                }
+            }
+
+            // Voice Language Group (F3: Auto / English / Hindi / Hinglish)
+            SettingsSectionCard(title = "VOICE LANGUAGE") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Prefs.VOICE_LANGUAGES.chunked(2).forEach { rowLanguages ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            rowLanguages.forEach { (code, label) ->
+                                val selected = voiceLanguage == code
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) IrisGreenDeep.copy(alpha = 0.55f) else IrisBackground)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selected) IrisGreen else IrisStroke,
+                                            shape = RoundedCornerShape(12.dp),
+                                        )
+                                        .clickable { voiceLanguage = code }
+                                        .testTag("settings_lang_$code")
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = IrisIcons.Check,
+                                            contentDescription = null,
+                                            tint = IrisGreen,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = label,
+                                        color = if (selected) IrisText else IrisMuted,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Hinglish works best in live voice sessions; offline mode falls back cleanly if Hindi voice data is not installed.",
+                        color = IrisMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
                 }
             }
 
@@ -439,6 +565,116 @@ fun SettingsSheet(
                         ),
                     )
                 }
+
+                // Battery Optimisation status row (F2)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Battery optimisation · ${if (batteryAllowed) "Allowed" else "Restricted"}",
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Allow unrestricted background activity so voice sessions stay alive.",
+                            color = IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = { BatteryGuide.openBatterySettings(context) },
+                        modifier = Modifier.testTag("settings_battery_fix_button"),
+                    ) {
+                        Text("Fix", color = IrisGreen, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
+            // Wake Word (Beta) Group (F9)
+            SettingsSectionCard(title = "WAKE WORD (BETA)") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Hey IRIS wake word",
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Listens offline for \"Hey IRIS\". Auto-stops after 30 min idle. Uses extra battery.",
+                            color = IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(
+                        checked = wakeWordEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && !isPermissionGranted(context, Manifest.permission.RECORD_AUDIO)) {
+                                onRequestPermission(Manifest.permission.RECORD_AUDIO)
+                                wakeWordEnabled = false
+                            } else {
+                                wakeWordEnabled = enabled
+                                prefs.wakeWordEnabled = enabled
+                                if (enabled) {
+                                    WakeWordService.start(context)
+                                } else {
+                                    WakeWordService.stop(context)
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("settings_wake_word_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = IrisBackground,
+                            checkedTrackColor = IrisGreen,
+                            uncheckedThumbColor = IrisMuted,
+                            uncheckedTrackColor = IrisBackground,
+                            uncheckedBorderColor = IrisStroke,
+                        ),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Only while charging",
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Stop listening automatically when unplugged.",
+                            color = IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(
+                        checked = wakeWordChargingOnly,
+                        onCheckedChange = { checked ->
+                            wakeWordChargingOnly = checked
+                            prefs.wakeWordChargingOnly = checked
+                        },
+                        modifier = Modifier.testTag("settings_wake_charging_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = IrisBackground,
+                            checkedTrackColor = IrisGreen,
+                            uncheckedThumbColor = IrisMuted,
+                            uncheckedTrackColor = IrisBackground,
+                            uncheckedBorderColor = IrisStroke,
+                        ),
+                    )
+                }
             }
 
             // Device Permissions Group
@@ -462,6 +698,27 @@ fun SettingsSheet(
                         modifier = Modifier
                             .weight(1f)
                             .testTag("settings_perm_calls"),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    PermissionChip(
+                        label = "Calendar",
+                        granted = calendarGranted,
+                        onClick = { onRequestPermission(Manifest.permission.READ_CALENDAR) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_perm_calendar"),
+                    )
+                    PermissionChip(
+                        label = "Camera",
+                        granted = cameraGranted,
+                        onClick = { onRequestPermission(Manifest.permission.CAMERA) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_perm_camera"),
                     )
                 }
             }
@@ -494,6 +751,76 @@ fun SettingsSheet(
                             modifier = Modifier.testTag("settings_clear_memory"),
                         ) {
                             Text("Clear", color = IrisError, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                // Crash reporting toggle & last report copy (F1)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Send crash reports",
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (lastCrashTs != null) {
+                                val formatted = Instant.ofEpochMilli(lastCrashTs)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(crashTimeFmt)
+                                "Last crash: $formatted (relay-only upload)."
+                            } else {
+                                "Last crash: None"
+                            },
+                            color = IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(
+                        checked = crashUploadEnabled,
+                        onCheckedChange = { crashUploadEnabled = it },
+                        modifier = Modifier.testTag("settings_crash_upload_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = IrisBackground,
+                            checkedTrackColor = IrisGreen,
+                            uncheckedThumbColor = IrisMuted,
+                            uncheckedTrackColor = IrisBackground,
+                            uncheckedBorderColor = IrisStroke,
+                        ),
+                    )
+                }
+
+                if (lastCrashTs != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = crashCopyNote ?: "Copy sanitized crash JSON for bug reports.",
+                            color = if (crashCopyNote != null) IrisGreen else IrisMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                val report = CrashReporter.lastCrashReport(context)
+                                if (report != null) {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("IRIS Crash Report", report))
+                                    crashCopyNote = "Copied last crash report."
+                                } else {
+                                    crashCopyNote = "No crash report on disk."
+                                }
+                            },
+                            modifier = Modifier.testTag("settings_copy_crash_button"),
+                        ) {
+                            Text("Copy last report", color = IrisGreen, fontSize = 12.sp)
                         }
                     }
                 }
@@ -574,7 +901,11 @@ fun SettingsSheet(
                         prefs.model = model
                         prefs.serverUrl = serverUrl
                         prefs.voice = voice
+                        prefs.voiceLanguage = voiceLanguage
                         prefs.confirmWrites = confirmWrites
+                        prefs.wakeWordEnabled = wakeWordEnabled
+                        prefs.wakeWordChargingOnly = wakeWordChargingOnly
+                        prefs.crashUploadEnabled = crashUploadEnabled
                         if (credsChanged && testState !is ConnectionTestUi.Success) {
                             SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Untested
                         }
@@ -661,33 +992,20 @@ private fun SettingsSectionCard(
 private fun isPermissionGranted(context: Context, permission: String): Boolean =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
-private suspend fun testGeminiEndpoint(apiKey: String): ConnectionTestUi = withContext(Dispatchers.IO) {
-    val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .build()
-
-    val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-    val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key=$encodedKey"
-    val request = Request.Builder().url(url).get().build()
-
-    try {
-        client.newCall(request).execute().use { response ->
-            when {
-                response.isSuccessful ->
-                    ConnectionTestUi.Success("Connected — Gemini API key verified (HTTP ${response.code}).")
-                response.code == 400 || response.code == 401 || response.code == 403 ->
-                    ConnectionTestUi.Failure("Authentication rejected (HTTP ${response.code}). Check your API key.")
-                else ->
-                    ConnectionTestUi.Failure("Endpoint returned HTTP ${response.code}.")
+private suspend fun testGeminiEndpoint(apiKey: String): ConnectionTestUi {
+    return when (val result = GeminiLiveModels.discoverLiveModels(apiKey)) {
+        is GeminiLiveModels.DiscoveryResult.Success -> {
+            val count = result.liveModels.size
+            val summary = if (count > 0) {
+                "Connected — Gemini API verified (HTTP ${result.httpCode}). Found $count Live voice ${if (count == 1) "model" else "models"}."
+            } else {
+                "Connected (HTTP ${result.httpCode}), but no Live audio models were listed for this key."
             }
+            ConnectionTestUi.Success(message = summary, liveModels = result.liveModels)
         }
-    } catch (t: Throwable) {
-        val raw = t.message ?: t.javaClass.simpleName
-        val safeMessage = raw.replace(apiKey, "[REDACTED]").replace(encodedKey, "[REDACTED]")
-        ConnectionTestUi.Failure("Connection failed: $safeMessage")
-    } finally {
-        runCatching { client.dispatcher.executorService.shutdown() }
+        is GeminiLiveModels.DiscoveryResult.Failure -> {
+            ConnectionTestUi.Failure(result.message)
+        }
     }
 }
 

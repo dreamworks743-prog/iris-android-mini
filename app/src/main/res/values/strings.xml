@@ -9,6 +9,8 @@
     <string name="action_stop_listening">Stop voice session</string>
     <string name="action_focus_keyboard">Focus message input</string>
     <string name="action_toggle_transcript">Toggle conversation transcript</string>
+    <string name="action_camera_ask">Ask with camera or photo</string>
+    <string name="action_screen_ask">Ask about current screen</string>
     <string name="composer_placeholder_ready">Type a message…</string>
     <string name="composer_placeholder_idle">Start mic to connect, or tap a tool above…</string>
 </resources>
