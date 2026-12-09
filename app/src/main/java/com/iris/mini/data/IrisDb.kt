@@ -16,6 +16,10 @@ import android.database.sqlite.SQLiteOpenHelper
 class IrisDb private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, NAME, null, VERSION) {
 
+    init {
+        runCatching { setWriteAheadLoggingEnabled(true) }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """

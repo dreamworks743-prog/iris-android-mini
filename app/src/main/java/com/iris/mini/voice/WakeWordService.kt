@@ -314,8 +314,12 @@ class WakeWordService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, WakeWordService::class.java).setAction(ACTION_STOP)
-            runCatching { context.startService(intent) }
+            val intent = Intent(context, WakeWordService::class.java)
+            if (SessionBus.wakeWordActive.value) {
+                runCatching { context.startService(intent.setAction(ACTION_STOP)) }
+            } else {
+                runCatching { context.stopService(intent) }
+            }
         }
     }
 }

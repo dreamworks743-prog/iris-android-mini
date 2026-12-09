@@ -36,7 +36,7 @@ class ToolRegistry(private val context: Context) {
     private val device = DeviceTools(context)
     private val weather = WeatherTool(context)
 
-    fun declarations(): JSONArray = JSONArray(DECLARATIONS)
+    fun declarations(): JSONArray = cachedDeclarations
 
     /** Tools that must be approved by the user before they run (plan section 4.6). */
     fun requiresConfirmation(name: String): Boolean = name in CONFIRM_REQUIRED
@@ -302,6 +302,12 @@ class ToolRegistry(private val context: Context) {
     companion object {
         private val CONFIRM_REQUIRED = setOf("write_file", "call_contact", "create_event", "run_routine")
 
+        private val cachedDeclarations: JSONArray by lazy { JSONArray(DECLARATIONS) }
+
+        fun warmDeclarations() {
+            cachedDeclarations
+        }
+
         fun isConfirmationRequired(name: String): Boolean = name in CONFIRM_REQUIRED
 
         /** Declared tool names in schema order, usable from Routines UI and pure JVM tests. */
@@ -311,327 +317,38 @@ class ToolRegistry(private val context: Context) {
                 .map { it.groupValues[1] }
                 .toList()
 
-        /** Kept as JSON text so the schemas read like the originals in browser-agent.ts. */
-        private const val DECLARATIONS = """
-        [
-          {
-            "name": "open_url",
-            "description": "Opens a specific web page in the phone's browser.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "url": {"type": "STRING", "description": "The full URL, e.g. https://github.com"}
-              },
-              "required": ["url"]
-            }
-          },
-          {
-            "name": "search_google",
-            "description": "Searches Google for a query and opens the results in the browser.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "query": {"type": "STRING", "description": "The search query."}
-              },
-              "required": ["query"]
-            }
-          },
-          {
-            "name": "search_youtube",
-            "description": "Searches YouTube for a query and opens the results in the browser.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "query": {"type": "STRING", "description": "The search query, e.g. a song name."}
-              },
-              "required": ["query"]
-            }
-          },
-          {
-            "name": "open_app",
-            "description": "Opens an app installed on the phone by its name, e.g. 'WhatsApp' or 'Camera'.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "app_name": {"type": "STRING", "description": "The app name as a person would say it."}
-              },
-              "required": ["app_name"]
-            }
-          },
-          {
-            "name": "get_time",
-            "description": "Returns the current date and time on the phone.",
-            "parameters": {"type": "OBJECT", "properties": {}}
-          },
-          {
-            "name": "remember",
-            "description": "Saves a durable fact about the user for future conversations.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "text": {"type": "STRING", "description": "The fact to remember, written as one short sentence."}
-              },
-              "required": ["text"]
-            }
-          },
-          {
-            "name": "recall",
-            "description": "Lists the facts saved with the remember tool.",
-            "parameters": {"type": "OBJECT", "properties": {}}
-          },
-          {
-            "name": "list_files",
-            "description": "Lists files and folders inside the user's workspace folder.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "path": {"type": "STRING", "description": "Relative folder path, e.g. 'notes'. Leave empty for the top level."}
-              }
-            }
-          },
-          {
-            "name": "read_file",
-            "description": "Reads a text file from the user's workspace folder.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "path": {"type": "STRING", "description": "Relative file path, e.g. 'notes/todo.md'"}
-              },
-              "required": ["path"]
-            }
-          },
-          {
-            "name": "create_folder",
-            "description": "Creates a folder inside the user's workspace folder.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "path": {"type": "STRING", "description": "Relative folder path, e.g. 'projects/iris'"}
-              },
-              "required": ["path"]
-            }
-          },
-          {
-            "name": "write_file",
-            "description": "Writes a text file inside the user's workspace folder. The user is asked to approve each write.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "path": {"type": "STRING", "description": "Relative file path, e.g. 'notes/idea.md'"},
-                "content": {"type": "STRING", "description": "The full text to write."}
-              },
-              "required": ["path", "content"]
-            }
-          },
-          {
-            "name": "set_alarm",
-            "description": "Sets an alarm in the phone's clock app.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "hour": {"type": "INTEGER", "description": "Hour in 24-hour time, 0–23."},
-                "minute": {"type": "INTEGER", "description": "Minute, 0–59."},
-                "label": {"type": "STRING", "description": "Optional label, e.g. 'stand up'."}
-              },
-              "required": ["hour", "minute"]
-            }
-          },
-          {
-            "name": "set_timer",
-            "description": "Starts a countdown timer in the phone's clock app.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "seconds": {"type": "INTEGER", "description": "Timer length in seconds."},
-                "label": {"type": "STRING", "description": "Optional label for the timer."}
-              },
-              "required": ["seconds"]
-            }
-          },
-          {
-            "name": "find_contact",
-            "description": "Looks up a phone number for a contact by name.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "name": {"type": "STRING", "description": "The contact name as the user says it."}
-              },
-              "required": ["name"]
-            }
-          },
-          {
-            "name": "call_contact",
-            "description": "Calls a contact by name. The user is asked to approve, then the dialer opens.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "name": {"type": "STRING", "description": "Contact name, or a phone number."}
-              },
-              "required": ["name"]
-            }
-          },
-          {
-            "name": "draft_message",
-            "description": "Drafts an SMS to a contact in the phone's messaging app. The user sends it.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "name": {"type": "STRING", "description": "Contact name, or a phone number."},
-                "body": {"type": "STRING", "description": "The message text."}
-              },
-              "required": ["name", "body"]
-            }
-          },
-          {
-            "name": "set_volume",
-            "description": "Changes the media volume: up, down, mute, unmute, max, or a number 0–100.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "level": {"type": "STRING", "description": "up, down, mute, unmute, max, or 0–100."}
-              },
-              "required": ["level"]
-            }
-          },
-          {
-            "name": "media_control",
-            "description": "Controls whatever music or video is playing: play, pause, next, previous, stop.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "action": {"type": "STRING", "description": "play, pause, next, previous or stop."}
-              },
-              "required": ["action"]
-            }
-          },
-          {
-            "name": "search_powers",
-            "description": "Searches the installed skill library (EMI, BMI, unit conversion, crypto price, dictionaries, calculators and more) for a skill that matches the request.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "query": {"type": "STRING", "description": "What the user wants to do, e.g. 'emi', 'bmi', 'crypto price', 'convert temperature'."}
-              },
-              "required": ["query"]
-            }
-          },
-          {
-            "name": "use_power",
-            "description": "Runs an installed skill by name, after finding it with search_powers.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "name": {"type": "STRING", "description": "The exact skill name returned by search_powers."},
-                "args": {"type": "STRING", "description": "A JSON object of arguments, e.g. {\"principal\":100000,\"annual_rate\":12,\"months\":12}. Use {} if the skill takes none."}
-              },
-              "required": ["name"]
-            }
-          },
-          {
-            "name": "open_settings",
-            "description": "Opens a settings screen: wifi, bluetooth, display, sound, apps, location, data or battery.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "screen": {"type": "STRING", "description": "Which settings screen to open."}
-              },
-              "required": ["screen"]
-            }
-          },
-          {
-            "name": "express_emotion",
-            "description": "Morphs IRIS's living 3D particle orb on screen to visually express an emotion while speaking.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "emotion": {
-                  "type": "STRING",
-                  "description": "One of: calm (emerald sphere), loved (magenta-pink 3D heart), joyful (golden 3D star), curious (cyan ripple), purring (rose-peach blush), dizzy (violet spiral galaxy), zen (teal torus halo)."
-                }
-              },
-              "required": ["emotion"]
-            }
-          },
-          {
-            "name": "navigate_to",
-            "description": "Opens turn-by-turn navigation to a place, address, or lat,lon coordinates.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "place": {"type": "STRING", "description": "Place, address, or coordinates, e.g. 'Hinjewadi Phase 2' or '12.97,77.64'."}
-              },
-              "required": ["place"]
-            }
-          },
-          {
-            "name": "get_weather",
-            "description": "Fetches real live weather and 3-day forecast for a named city from Open-Meteo. Never guess weather without calling this.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "city": {"type": "STRING", "description": "City name, e.g. 'Pune' or 'Mumbai'. Ask the user if none is given."},
-                "forecast": {"type": "BOOLEAN", "description": "True to include a 3-day forecast outlook."}
-              }
-            }
-          },
-          {
-            "name": "send_whatsapp",
-            "description": "Opens WhatsApp with a prefilled message to a contact or phone number. The user taps send.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "name": {"type": "STRING", "description": "Contact name or phone number."},
-                "message": {"type": "STRING", "description": "The WhatsApp message text."}
-              },
-              "required": ["name", "message"]
-            }
-          },
-          {
-            "name": "fix_battery_settings",
-            "description": "Opens the phone's battery optimisation or OEM autostart settings so IRIS is not paused in the background.",
-            "parameters": {"type": "OBJECT", "properties": {}}
-          },
-          {
-            "name": "read_calendar",
-            "description": "Reads upcoming events from the user's Android calendar.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "days": {"type": "INTEGER", "description": "Number of days ahead to check (default 1, max 30)."}
-              }
-            }
-          },
-          {
-            "name": "create_event",
-            "description": "Opens the calendar app prefilled to create an event. Always resolve natural dates like 'kal 4 baje' into ISO format 'yyyy-MM-ddTHH:mm' before calling. Asks user approval first.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "title": {"type": "STRING", "description": "Event title, e.g. 'Project review'."},
-                "start": {"type": "STRING", "description": "Start date/time in ISO format 'yyyy-MM-ddTHH:mm' or 'yyyy-MM-dd HH:mm'."},
-                "minutes": {"type": "INTEGER", "description": "Duration in minutes (default 60)."},
-                "location": {"type": "STRING", "description": "Optional event location."}
-              },
-              "required": ["title", "start"]
-            }
-          },
-          {
-            "name": "list_routines",
-            "description": "Lists the user's saved deterministic routines.",
-            "parameters": {"type": "OBJECT", "properties": {}}
-          },
-          {
-            "name": "run_routine",
-            "description": "Runs a saved user routine by name. Asks user approval first; confirmation-gated steps inside routines are automatically skipped.",
-            "parameters": {
-              "type": "OBJECT",
-              "properties": {
-                "name": {"type": "STRING", "description": "Routine name as saved by the user."}
-              },
-              "required": ["name"]
-            }
-          }
-        ]
-        """
+        /** Compact 30-tool JSON schema preserving all 22 original tools in order plus 8 upgraded tools. */
+        private const val DECLARATIONS = """[
+{"name":"open_url","description":"Open a URL in the browser.","parameters":{"type":"OBJECT","properties":{"url":{"type":"STRING","description":"Full URL."}},"required":["url"]}},
+{"name":"search_google","description":"Search Google in the browser.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Query."}},"required":["query"]}},
+{"name":"search_youtube","description":"Search YouTube in the browser.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Query."}},"required":["query"]}},
+{"name":"open_app","description":"Open an installed app by name.","parameters":{"type":"OBJECT","properties":{"app_name":{"type":"STRING","description":"App name."}},"required":["app_name"]}},
+{"name":"get_time","description":"Get current local date and time.","parameters":{"type":"OBJECT","properties":{}}},
+{"name":"remember","description":"Save a durable user fact.","parameters":{"type":"OBJECT","properties":{"text":{"type":"STRING","description":"Short fact."}},"required":["text"]}},
+{"name":"recall","description":"List saved user facts.","parameters":{"type":"OBJECT","properties":{}}},
+{"name":"list_files","description":"List files in workspace folder.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING","description":"Relative folder path."}}}},
+{"name":"read_file","description":"Read a workspace text file.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING","description":"Relative file path."}},"required":["path"]}},
+{"name":"create_folder","description":"Create a workspace folder.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING","description":"Relative folder path."}},"required":["path"]}},
+{"name":"write_file","description":"Write a workspace text file (asks approval).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING","description":"Relative file path."},"content":{"type":"STRING","description":"Text content."}},"required":["path","content"]}},
+{"name":"set_alarm","description":"Set a clock alarm.","parameters":{"type":"OBJECT","properties":{"hour":{"type":"INTEGER","description":"0-23"},"minute":{"type":"INTEGER","description":"0-59"},"label":{"type":"STRING","description":"Optional label."}},"required":["hour","minute"]}},
+{"name":"set_timer","description":"Start a countdown timer.","parameters":{"type":"OBJECT","properties":{"seconds":{"type":"INTEGER","description":"Seconds."},"label":{"type":"STRING","description":"Optional label."}},"required":["seconds"]}},
+{"name":"find_contact","description":"Find a contact phone number.","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Contact name."}},"required":["name"]}},
+{"name":"call_contact","description":"Call a contact or number (asks approval).","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Name or number."}},"required":["name"]}},
+{"name":"draft_message","description":"Draft an SMS (user taps send).","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Name or number."},"body":{"type":"STRING","description":"SMS text."}},"required":["name","body"]}},
+{"name":"set_volume","description":"Set media volume: up, down, mute, unmute, max, or 0-100.","parameters":{"type":"OBJECT","properties":{"level":{"type":"STRING","description":"Target level."}},"required":["level"]}},
+{"name":"media_control","description":"Control playback: play, pause, next, previous, stop.","parameters":{"type":"OBJECT","properties":{"action":{"type":"STRING","description":"Playback action."}},"required":["action"]}},
+{"name":"search_powers","description":"Search 108 installed skills (EMI, BMI, units, crypto, etc.).","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Skill query."}},"required":["query"]}},
+{"name":"use_power","description":"Run an installed skill found by search_powers.","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Exact skill name."},"args":{"type":"STRING","description":"JSON args object or {}."}},"required":["name"]}},
+{"name":"open_settings","description":"Open settings: wifi, bluetooth, display, sound, apps, location, data, battery.","parameters":{"type":"OBJECT","properties":{"screen":{"type":"STRING","description":"Settings screen."}},"required":["screen"]}},
+{"name":"express_emotion","description":"Morph 3D orb emotion while speaking.","parameters":{"type":"OBJECT","properties":{"emotion":{"type":"STRING","description":"calm, loved, joyful, curious, purring, dizzy, or zen."}},"required":["emotion"]}},
+{"name":"navigate_to","description":"Start navigation to a place or lat,lon.","parameters":{"type":"OBJECT","properties":{"place":{"type":"STRING","description":"Place or coordinates."}},"required":["place"]}},
+{"name":"get_weather","description":"Get live weather and 3-day forecast via Open-Meteo.","parameters":{"type":"OBJECT","properties":{"city":{"type":"STRING","description":"City name."},"forecast":{"type":"BOOLEAN","description":"Include 3-day forecast."}}}},
+{"name":"send_whatsapp","description":"Open prefilled WhatsApp chat (user taps send).","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Name or number."},"message":{"type":"STRING","description":"Message text."}},"required":["name","message"]}},
+{"name":"fix_battery_settings","description":"Open OEM battery/autostart settings.","parameters":{"type":"OBJECT","properties":{}}},
+{"name":"read_calendar","description":"Read upcoming calendar events.","parameters":{"type":"OBJECT","properties":{"days":{"type":"INTEGER","description":"Days ahead (1-30)."}}}},
+{"name":"create_event","description":"Draft calendar event (asks approval; pass ISO yyyy-MM-ddTHH:mm).","parameters":{"type":"OBJECT","properties":{"title":{"type":"STRING","description":"Title."},"start":{"type":"STRING","description":"ISO yyyy-MM-ddTHH:mm."},"minutes":{"type":"INTEGER","description":"Duration mins."},"location":{"type":"STRING","description":"Optional location."}},"required":["title","start"]}},
+{"name":"list_routines","description":"List saved user routines.","parameters":{"type":"OBJECT","properties":{}}},
+{"name":"run_routine","description":"Run a saved routine by name (asks approval).","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Routine name."}},"required":["name"]}}
+]"""
     }
 }

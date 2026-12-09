@@ -18,7 +18,15 @@ class Prefs(context: Context) {
     var apiKey: String
         get() {
             val stored = sp.getString(KEY_API_ENC, "") ?: ""
-            if (stored.isNotBlank()) return SecureStore.decrypt(stored) ?: ""
+            if (stored.isNotBlank()) {
+                val cached = cachedApiKey
+                if (cached != null && cached.first == stored) return cached.second
+                val decrypted = SecureStore.decrypt(stored) ?: ""
+                if (decrypted.isNotEmpty()) {
+                    cachedApiKey = stored to decrypted
+                }
+                return decrypted
+            }
 
             val legacy = sp.getString(KEY_API_LEGACY, "") ?: ""
             if (legacy.isNotBlank()) {
@@ -30,14 +38,17 @@ class Prefs(context: Context) {
         set(value) {
             val trimmed = value.trim()
             if (trimmed.isEmpty()) {
+                cachedApiKey = null
                 sp.edit().remove(KEY_API_ENC).apply()
                 return
             }
             val encrypted = SecureStore.encrypt(trimmed)
             if (encrypted == null) {
                 // Keystore unavailable: do not silently fall back to plaintext.
+                cachedApiKey = null
                 sp.edit().remove(KEY_API_ENC).apply()
             } else {
+                cachedApiKey = encrypted to trimmed
                 sp.edit().putString(KEY_API_ENC, encrypted).apply()
             }
         }
@@ -101,6 +112,9 @@ class Prefs(context: Context) {
     fun hasCredentials(): Boolean = apiKey.isNotBlank() || serverUrl.isNotBlank()
 
     companion object {
+        @Volatile
+        private var cachedApiKey: Pair<String, String>? = null
+
         private const val NAME = "iris_prefs"
         private const val KEY_API_ENC = "api_key_enc"
         private const val KEY_API_LEGACY = "api_key"

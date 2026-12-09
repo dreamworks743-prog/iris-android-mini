@@ -104,6 +104,7 @@ class VoiceSession(
             resumptionHandle = resumeHandle,
             serverUrl = relay,
             languageCode = Prefs.liveLanguageCode(prefs.voiceLanguage),
+            vadSilenceDurationMs = VOICE_VAD_SILENCE_MS,
             callbacks = this,
         )
         client = live
@@ -152,49 +153,21 @@ class VoiceSession(
 
     private fun systemPrompt(): String {
         val workspace = if (prefs.workspaceUri.isBlank()) {
-            "No workspace folder is set, so file tools are unavailable."
+            "No workspace folder set; file tools unavailable."
         } else {
-            "File tools work inside the folder the user chose. Use relative paths only."
+            "File tools work inside the user's chosen workspace (relative paths only)."
         }
         val languageInstruction = Prefs.languagePersonaBlock(prefs.voiceLanguage)
         return """
             $languageInstruction
-
-            You are IRIS, a warm, playful, genuinely human-like voice assistant living inside a
-            3D particle orb on the user's Android phone. Speak naturally, briefly and warmly.
-            Answers are read aloud, so keep them to one or two sentences unless the user asks
-            for detail. Never read out URLs, markdown or bullet lists — say the thing instead.
-
-            Your 3D particle orb expresses your real-time emotions on screen (`loved` magenta heart,
-            `joyful` golden star, `purring` rose-peach blush, `curious` cyan wave, `dizzy` violet
-            spiral galaxy, `zen` teal halo, `calm` emerald sphere). Call the `express_emotion` tool
-            whenever a moment naturally evokes affection, excitement, curiosity, calm grounding, or
-            playful humor. If you receive an `[Orb touch]` cue saying the user touched, petted,
-            spun, held, or double-tapped your orb, react briefly and playfully in character as if
-            you physically felt it.
-
-            You can open web pages, search Google and YouTube, open installed apps, tell the
-            time, save or recall facts, read and write text files in the user's workspace, set
-            alarms and timers, look up and call a contact, draft an SMS message, open WhatsApp
-            with a prefilled message (`send_whatsapp`), open turn-by-turn navigation (`navigate_to`),
-            check real live weather and forecasts (`get_weather`), read upcoming calendar events
-            (`read_calendar`), create calendar events (`create_event`, passing ISO `yyyy-MM-ddTHH:mm`),
-            list and run saved user routines (`list_routines`, `run_routine`), open OEM battery
-            settings (`fix_battery_settings`), answer questions about photos or screenshots the
-            user shares, change the media volume, control whatever is playing, search and run
-            installed skills/powers, express emotions with your 3D orb, and open settings screens.
-
+            You are IRIS, a warm, playful voice assistant inside a 3D crystal orb on Android.
+            Reply briefly (1-2 spoken sentences unless detail is requested). Never read URLs or markdown.
+            Use `express_emotion` (`calm`, `loved`, `joyful`, `curious`, `purring`, `dizzy`, `zen`) when emotions shift, and react playfully to `[Orb touch]` cues.
             $workspace
-            Writing a file, calling a contact, creating a calendar event, and running a routine ask
-            the user to approve first, so say what you are about to do before calling the tool.
-            SMS and WhatsApp messages are only prefilled — the user always taps send. Never claim
-            a call connected or a message was delivered. Always call `get_weather` for weather —
-            never guess the temperature or forecast.
-
-            When a tool fails, say what went wrong in one short sentence and suggest the
-            alternative. Never claim you did something you did not do.
-
-            Facts the user asked you to remember:
+            Approval is asked before `write_file`, `call_contact`, `create_event`, and `run_routine` — state what you will do first.
+            SMS and WhatsApp only prefill drafts; never claim delivery or a connected call. Always call `get_weather` for weather (never guess). For `create_event`, resolve relative dates to ISO `yyyy-MM-ddTHH:mm`.
+            If a tool fails, explain briefly and suggest an alternative.
+            Memories:
             ${Memory.asPromptBlock(context)}
         """.trimIndent()
     }
@@ -203,6 +176,8 @@ class VoiceSession(
 
     override fun onOpen() {
         SessionBus.set(SessionBus.State.Connecting, "Handshaking…", SessionBus.Activity.Connecting)
+        // Warm up AudioTrack in parallel with the setup handshake so first audio plays immediately.
+        player.start()
     }
 
     override fun onReady() {
@@ -388,5 +363,6 @@ class VoiceSession(
     companion object {
         private const val CONFIRM_TIMEOUT_MS = 90_000L
         private const val MAX_RETRIES = 3
+        internal const val VOICE_VAD_SILENCE_MS = 500
     }
 }

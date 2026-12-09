@@ -15,7 +15,11 @@ object Memory {
 
     private const val MAX = 50
 
+    @Volatile
+    private var cachedItems: List<String>? = null
+
     fun load(context: Context): List<String> {
+        cachedItems?.let { return it }
         val out = mutableListOf<String>()
         runCatching {
             IrisDb.get(context).readableDatabase
@@ -27,7 +31,9 @@ object Memory {
                     }
                 }
         }
-        return out
+        val snapshot = out.toList()
+        cachedItems = snapshot
+        return snapshot
     }
 
     fun add(context: Context, text: String): List<String> {
@@ -44,6 +50,7 @@ object Memory {
                 "DELETE FROM memory WHERE id NOT IN (SELECT id FROM memory ORDER BY id DESC LIMIT $MAX)"
             )
         }
+        cachedItems = null
         return load(context)
     }
 
@@ -57,16 +64,18 @@ object Memory {
                 arrayOf("%${needle.trim()}%"),
             )
         }
+        cachedItems = null
         return removed
     }
 
     fun clear(context: Context) {
+        cachedItems = null
         runCatching { IrisDb.get(context).writableDatabase.delete("memory", null, null) }
     }
 
     fun asPromptBlock(context: Context): String {
         val items = load(context)
-        if (items.isEmpty()) return "No saved memories yet."
+        if (items.isEmpty()) return "None."
         return items.joinToString(separator = "\n") { "- $it" }
     }
 

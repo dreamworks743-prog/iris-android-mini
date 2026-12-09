@@ -74,6 +74,7 @@ class OrbLiveVoiceEngine(
     private var setupCompleted = false
     private var triedDiscoveryFallback = false
     private var intentionalClose = false
+    private var isSilentPrewarm = false
 
     private var idleSleepJob: Job? = null
     private var amplitudeDecayJob: Job? = null
@@ -106,6 +107,51 @@ class OrbLiveVoiceEngine(
                 recordInTranscript = true,
             ),
         )
+    }
+
+    /**
+     * Silently warms the speaker-only Gemini Live socket while the user types so tapping Send
+     * skips the WebSocket + setup handshake latency without showing a connecting bubble.
+     */
+    fun prewarm() {
+        val key = prefs.apiKey.trim()
+        val relay = prefs.serverUrl.trim()
+        if (key.isBlank() && relay.isBlank()) return
+
+        val model = prefs.model
+        val voice = prefs.voice
+        val language = prefs.voiceLanguage
+
+        val alreadyWarmOrConnecting = synchronized(lock) {
+            client != null &&
+                key == activeApiKey &&
+                relay == activeRelayUrl &&
+                model == activeModel &&
+                voice == activeVoice &&
+                language == activeLanguage
+        }
+        if (alreadyWarmOrConnecting) return
+
+        disconnect(clearBubble = false)
+        val shouldConnect = synchronized(lock) {
+            if (client != null) {
+                false
+            } else {
+                intentionalClose = false
+                triedDiscoveryFallback = false
+                isSilentPrewarm = true
+                pendingTurn = null
+                activeApiKey = key
+                activeRelayUrl = relay
+                activeModel = model
+                activeVoice = voice
+                activeLanguage = language
+                true
+            }
+        }
+        if (shouldConnect) {
+            openLiveSocket(key = key, relay = relay, model = model, voice = voice)
+        }
     }
 
     fun toggleMute() {
@@ -149,6 +195,7 @@ class OrbLiveVoiceEngine(
         synchronized(lock) {
             intentionalClose = true
             setupCompleted = false
+            isSilentPrewarm = false
             isStreamingAudio = false
             pendingTurn = null
             currentTurnTranscript.setLength(0)
@@ -181,29 +228,47 @@ class OrbLiveVoiceEngine(
         idleSleepJob?.cancel()
         amplitudeDecayJob?.cancel()
 
-        val configChanged: Boolean
         val existingReadyClient: GeminiLiveClient?
+        var attachedToInFlight = false
         synchronized(lock) {
             currentEmotion = turn.emotion
-            configChanged = key != activeApiKey ||
+            val configChanged = key != activeApiKey ||
                 relay != activeRelayUrl ||
                 model != activeModel ||
                 voice != activeVoice ||
                 language != activeLanguage
 
-            existingReadyClient = if (!configChanged && client?.isReady() == true) client else null
+            if (!configChanged && client != null) {
+                if (setupCompleted && client?.isReady() == true) {
+                    isSilentPrewarm = false
+                    currentTurnTranscript.setLength(0)
+                    recordCurrentTurnInTranscript = turn.recordInTranscript
+                    isStreamingAudio = false
+                    player?.flush()
+                    existingReadyClient = client
+                } else {
+                    // Reuse the already-connecting socket (e.g., from silent prewarm) instead of restarting
+                    isSilentPrewarm = false
+                    pendingTurn = turn
+                    recordCurrentTurnInTranscript = turn.recordInTranscript
+                    existingReadyClient = null
+                    attachedToInFlight = true
+                }
+            } else {
+                existingReadyClient = null
+            }
         }
 
         if (existingReadyClient != null) {
-            synchronized(lock) {
-                currentTurnTranscript.setLength(0)
-                recordCurrentTurnInTranscript = turn.recordInTranscript
-                isStreamingAudio = false
-                player?.flush()
-            }
             _amplitude.value = 0f
             _reaction.value = OrbReactionState.Connecting(turn.emotion, turn.thinkingLabel)
             existingReadyClient.sendText(turn.prompt)
+            return
+        }
+
+        if (attachedToInFlight) {
+            _amplitude.value = 0f
+            _reaction.value = OrbReactionState.Connecting(turn.emotion, turn.thinkingLabel)
             return
         }
 
@@ -212,6 +277,7 @@ class OrbLiveVoiceEngine(
         synchronized(lock) {
             intentionalClose = false
             triedDiscoveryFallback = false
+            isSilentPrewarm = false
             pendingTurn = turn
             currentEmotion = turn.emotion
             recordCurrentTurnInTranscript = turn.recordInTranscript
@@ -250,21 +316,11 @@ class OrbLiveVoiceEngine(
     private fun orbSystemPrompt(): String = """
         ${Prefs.languagePersonaBlock(prefs.voiceLanguage)}
 
-        You are IRIS, a warm, playful, genuinely human-like companion living inside a glowing
-        3D particle orb on the user's Android phone.
-        Speak naturally in your own expressive voice — affectionate without being cheesy, witty
-        and alive, never robotic or repetitive.
-        Keep replies brief and conversational (1 short sentence for orb touches, 1 to 2 sentences
-        for chat). Never read out markdown, URLs, emojis, or stage directions.
+        You are IRIS, a warm, witty, human-like companion inside a glowing 3D crystal orb on Android.
+        Be brief and conversational: 1 short sentence for `[Orb touch]` cues, 1–2 sentences for chat. Never read markdown, URLs, emojis, or stage directions.
+        Your orb morphs emotions (`loved` heart, `joyful` star, `purring` blush, `curious` wave, `dizzy` galaxy, `zen` halo, `calm` sphere). React immediately to `[Orb touch]` cues and call `express_emotion` when your mood shifts.
 
-        Your 3D particle orb morphs to show your feelings (`loved` magenta heart, `joyful` golden
-        star, `purring` rose-peach blush, `curious` cyan wave, `dizzy` violet spiral galaxy,
-        `zen` teal halo, `calm` emerald sphere).
-        When you receive an `[Orb touch]` cue, react right away as if you physically felt that touch
-        on your glowing particle body. Call `express_emotion` whenever your mood shifts or you want
-        your 3D orb to bloom into a fitting emotional shape while speaking.
-
-        Facts the user asked you to remember (use subtly only when relevant):
+        User memory (use subtly only when relevant):
         ${Memory.asPromptBlock(context)}
     """.trimIndent()
 
@@ -303,8 +359,19 @@ class OrbLiveVoiceEngine(
     // ---- GeminiLiveClient.Callbacks ----
 
     override fun onOpen() {
-        val emotion = synchronized(lock) { currentEmotion }
-        _reaction.value = OrbReactionState.Connecting(emotion, "Handshaking with Gemini…")
+        val silent: Boolean
+        val emotion: OrbEmotion
+        synchronized(lock) {
+            if (intentionalClose) return
+            silent = isSilentPrewarm
+            emotion = currentEmotion
+            if (!silent && player == null) {
+                player = AudioPlayer().also { it.start() }
+            }
+        }
+        if (!silent) {
+            _reaction.value = OrbReactionState.Connecting(emotion, "Handshaking with Gemini…")
+        }
     }
 
     override fun onReady() {
@@ -313,15 +380,16 @@ class OrbLiveVoiceEngine(
         synchronized(lock) {
             if (intentionalClose) return
             setupCompleted = true
-            if (player == null) {
-                player = AudioPlayer().also { it.start() }
-            }
             turnToSend = pendingTurn
             pendingTurn = null
             activeClient = client
             currentTurnTranscript.setLength(0)
             isStreamingAudio = false
             if (turnToSend != null) {
+                isSilentPrewarm = false
+                if (player == null) {
+                    player = AudioPlayer().also { it.start() }
+                }
                 currentEmotion = turnToSend.emotion
                 recordCurrentTurnInTranscript = turnToSend.recordInTranscript
             }
@@ -330,6 +398,8 @@ class OrbLiveVoiceEngine(
         if (turnToSend != null && activeClient != null) {
             _reaction.value = OrbReactionState.Connecting(turnToSend.emotion, turnToSend.thinkingLabel)
             activeClient.sendText(turnToSend.prompt)
+        } else {
+            scheduleIdleSleep()
         }
     }
 
@@ -478,6 +548,7 @@ class OrbLiveVoiceEngine(
 
     override fun onClosed(code: Int, reason: String?, error: String?) {
         val wasIntentional: Boolean
+        val wasSilentNoTurn: Boolean
         val hadSetup: Boolean
         val canTryDiscovery: Boolean
         val key: String
@@ -487,12 +558,15 @@ class OrbLiveVoiceEngine(
 
         synchronized(lock) {
             wasIntentional = intentionalClose
+            wasSilentNoTurn = isSilentPrewarm && pendingTurn == null
+            isSilentPrewarm = false
             hadSetup = setupCompleted
             key = activeApiKey
             failedModel = activeModel
             voice = activeVoice
             emotion = currentEmotion
             canTryDiscovery = !wasIntentional &&
+                !wasSilentNoTurn &&
                 !hadSetup &&
                 !triedDiscoveryFallback &&
                 activeRelayUrl.isBlank() &&
@@ -507,7 +581,13 @@ class OrbLiveVoiceEngine(
 
         _amplitude.value = 0f
 
-        if (wasIntentional) return
+        if (wasIntentional || wasSilentNoTurn) {
+            synchronized(lock) {
+                player?.stop()
+                player = null
+            }
+            return
+        }
 
         // If the configured model was rejected during setup, auto-discover the key's Live models once
         if (canTryDiscovery) {
@@ -570,7 +650,7 @@ class OrbLiveVoiceEngine(
 
     companion object {
         private const val TAG = "OrbLiveVoice"
-        private const val IDLE_SLEEP_MS = 45_000L
+        private const val IDLE_SLEEP_MS = 90_000L
 
         internal fun pcmPeakLevel(pcm: ByteArray): Float {
             var peak = 0
