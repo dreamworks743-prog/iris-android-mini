@@ -34,7 +34,6 @@ class GeminiLiveClient(
     private val languageCode: String? = null,
     private val enableInputTranscription: Boolean = true,
     private val enableOutputTranscription: Boolean = true,
-    private val vadSilenceDurationMs: Int? = null,
     private val callbacks: Callbacks,
 ) {
 
@@ -59,19 +58,13 @@ class GeminiLiveClient(
     @Volatile
     private var closed = false
 
-    @Volatile
-    private var includeLatencyTuning = true
-
-    @Volatile
-    private var retriedWithoutTuning = false
-
     private val listener = object : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (closed || webSocket !== socket) return
-            Log.i(TAG, "socket open (model=$model voice=$voice lang=${languageCode ?: "auto"} tuning=$includeLatencyTuning)")
+            Log.i(TAG, "socket open (model=$model voice=$voice lang=${languageCode ?: "auto"})")
             callbacks.onOpen()
-            webSocket.send(setupFrame(includeLatencyTuning).toString())
+            webSocket.send(setupFrame().toString())
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -101,14 +94,9 @@ class GeminiLiveClient(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (closed || webSocket !== socket) return
-            val safeReason = redactSecret(reason, apiKey)
-            if (!ready && includeLatencyTuning && !retriedWithoutTuning && isSetupParameterError(code, safeReason)) {
-                Log.w(TAG, "Setup parameter rejected ($code: $safeReason); retrying immediately without optional latency tuning")
-                retryWithoutLatencyTuning()
-                return
-            }
             closed = true
             ready = false
+            val safeReason = redactSecret(reason, apiKey)
             Log.i(TAG, "socket closed $code $safeReason")
             callbacks.onClosed(code, safeReason.ifBlank { null }, null)
         }
@@ -117,14 +105,6 @@ class GeminiLiveClient(
     fun isReady(): Boolean = ready && !closed
 
     fun connect() {
-        val request = Request.Builder().url(endpoint()).build()
-        socket = sharedHttpClient.newWebSocket(request, listener)
-    }
-
-    private fun retryWithoutLatencyTuning() {
-        retriedWithoutTuning = true
-        includeLatencyTuning = false
-        ready = false
         val request = Request.Builder().url(endpoint()).build()
         socket = sharedHttpClient.newWebSocket(request, listener)
     }
@@ -222,7 +202,7 @@ class GeminiLiveClient(
         runCatching { current?.close(1000, "client stop") }
     }
 
-    private fun setupFrame(withLatencyTuning: Boolean): JSONObject {
+    private fun setupFrame(): JSONObject {
         val speechConfig = JSONObject().put(
             "voiceConfig",
             JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)),
@@ -235,10 +215,6 @@ class GeminiLiveClient(
             .put("responseModalities", JSONArray().put("AUDIO"))
             .put("speechConfig", speechConfig)
 
-        if (withLatencyTuning && supportsThinkingBudget(model)) {
-            generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-        }
-
         val setup = JSONObject()
             .put("model", if (model.startsWith("models/")) model else "models/$model")
             .put("generationConfig", generationConfig)
@@ -246,16 +222,6 @@ class GeminiLiveClient(
                 "systemInstruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))),
             )
-
-        if (withLatencyTuning && vadSilenceDurationMs != null && vadSilenceDurationMs > 0) {
-            setup.put(
-                "realtimeInputConfig",
-                JSONObject().put(
-                    "automaticActivityDetection",
-                    JSONObject().put("silenceDurationMs", vadSilenceDurationMs),
-                ),
-            )
-        }
 
         if (toolDeclarations.length() > 0) {
             setup.put("tools", JSONArray().put(JSONObject().put("functionDeclarations", toolDeclarations)))
@@ -293,11 +259,6 @@ class GeminiLiveClient(
             val msg = err.optString("message").ifBlank { err.toString() }
             val code = err.optInt("code", -1)
             Log.e(TAG, "server error frame ($code): $msg")
-            if (!ready && includeLatencyTuning && !retriedWithoutTuning && isSetupParameterError(code, msg)) {
-                runCatching { socket?.close(1000, "retry setup") }
-                retryWithoutLatencyTuning()
-                return
-            }
             if (!closed) {
                 closed = true
                 ready = false
@@ -401,22 +362,6 @@ class GeminiLiveClient(
             }
         }
 
-        /** Gemini 2.5 native-audio models support `thinkingBudget: 0` for lowest voice latency. */
-        internal fun supportsThinkingBudget(model: String): Boolean =
-            model.lowercase(Locale.ROOT).contains("2.5")
-
-        /** Detects a server rejection of optional setup fields (`thinkingConfig` / `realtimeInputConfig`). */
-        internal fun isSetupParameterError(code: Int, message: String?): Boolean {
-            val lower = message.orEmpty().lowercase(Locale.ROOT)
-            if (code == 1007 || code == 400) return true
-            return lower.contains("thinkingconfig") ||
-                lower.contains("thinkingbudget") ||
-                lower.contains("realtimeinputconfig") ||
-                lower.contains("automaticactivitydetection") ||
-                lower.contains("unknown name") ||
-                lower.contains("invalid json payload")
-        }
-
         internal fun redactSecret(text: String, secret: String): String {
             val clean = secret.trim()
             if (clean.isEmpty()) return text
@@ -465,22 +410,6 @@ class GeminiLiveClient(
                 ""
             }
             return """{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"${escapeJson(voice)}"}}$langPart}"""
-        }
-
-        /** Pure JVM-safe builder mirroring the latency tuning fields of `setupFrame()`. */
-        internal fun buildSetupLatencyOptionsJson(
-            model: String,
-            vadSilenceDurationMs: Int? = null,
-            includeTuning: Boolean = true,
-        ): String {
-            val parts = mutableListOf<String>()
-            if (includeTuning && supportsThinkingBudget(model)) {
-                parts += """"thinkingConfig":{"thinkingBudget":0}"""
-            }
-            if (includeTuning && vadSilenceDurationMs != null && vadSilenceDurationMs > 0) {
-                parts += """"realtimeInputConfig":{"automaticActivityDetection":{"silenceDurationMs":$vadSilenceDurationMs}}"""
-            }
-            return "{${parts.joinToString(",")}}"
         }
 
         /** Pure JVM-safe builder mirroring the `clientContent` JSON emitted by `sendImage()`. */

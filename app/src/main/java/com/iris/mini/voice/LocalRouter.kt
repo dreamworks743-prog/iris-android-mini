@@ -41,29 +41,6 @@ object LocalRouter {
     private val NAVIGATE_SUFFIX = Regex("""^(.+?)\s+(?:le chalo|ka raasta batao)\s*$""", RegexOption.IGNORE_CASE)
     private val WEATHER_EN = Regex("""\bweather(?:\s+(?:in|for|at))?\s+([a-zA-Z][a-zA-Z\s.-]{1,40})$""", RegexOption.IGNORE_CASE)
     private val WEATHER_HI = Regex("""^([a-zA-Z][a-zA-Z\s.-]{1,40})\s+ka\s+mausam\b|\bmausam\s+(?:in\s+)?([a-zA-Z][a-zA-Z\s.-]{1,40})$""", RegexOption.IGNORE_CASE)
-    private val SEARCH_YOUTUBE = Regex(
-        """^(?:please\s+)?(?:search\s+youtube\s+(?:for\s+)?(.+)|youtube\s+(?:search|pe|par)\s+(.+?)(?:\s+(?:chalao|search\s+karo|play\s+karo))?|(?:search|play)\s+(.+?)\s+on\s+youtube)[.!?]*$""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val SEARCH_GOOGLE = Regex(
-        """^(?:please\s+)?(?:search\s+google\s+(?:for\s+)?(.+)|google\s+(?:search|pe|par)\s+(.+?)(?:\s+search\s+karo)?|search\s+(.+?)\s+on\s+google)[.!?]*$""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val OPEN_URL = Regex(
-        """^(?:please\s+)?(?:open|go\s+to|visit)\s+((?:https?://\S+)|(?:www\.\S+)|(?:[a-zA-Z0-9-]+\.(?:com|org|net|in|io|dev|ai|co|edu|gov)(?:/\S*)?))[.!?]*$""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val OPEN_APP_EN = Regex(
-        """^(?:please\s+)?(?:(?:can|could)\s+you\s+)?(?:open|launch)\s+(?:the\s+)?([a-zA-Z0-9][a-zA-Z0-9 +.&'-]{0,28}?)(?:\s+app)?(?:\s+please)?[.!?]*$""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val OPEN_APP_HI = Regex(
-        """^([a-zA-Z0-9][a-zA-Z0-9 +.&'-]{0,28}?)(?:\s+app)?\s+(?:kholo|khol\s+do|open\s+karo|chalu\s+karo)[.!?]*$""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val NON_APP_OPEN_PREFIXES = setOf(
-        "a", "an", "my", "this", "that", "it", "up", "file", "folder", "door", "window", "chat", "conversation", "link", "url",
-    )
 
     /** Pure intent matcher for JVM unit testing and deterministic routing. */
     internal fun parseIntent(input: String): ParsedIntent? {
@@ -144,16 +121,6 @@ object LocalRouter {
             return ParsedIntent("get_date", directReply = "Today is $today.")
         }
 
-        SEARCH_YOUTUBE.matchEntire(text)?.let { match ->
-            val q = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }?.trim()
-            if (!q.isNullOrEmpty()) return ParsedIntent("search_youtube", mapOf("query" to q))
-        }
-
-        SEARCH_GOOGLE.matchEntire(text)?.let { match ->
-            val q = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }?.trim()
-            if (!q.isNullOrEmpty()) return ParsedIntent("search_google", mapOf("query" to q))
-        }
-
         VOLUME.find(lower)?.let { match ->
             val level = when {
                 match.value.contains("up") || match.value.contains("louder") || match.value.contains("badhao") -> "up"
@@ -178,27 +145,6 @@ object LocalRouter {
 
         SETTINGS.find(lower)?.let { match ->
             return ParsedIntent("open_settings", mapOf("screen" to match.groupValues[1]))
-        }
-
-        OPEN_URL.matchEntire(text)?.let { match ->
-            val url = match.groupValues[1].trim()
-            if (url.isNotEmpty()) return ParsedIntent("open_url", mapOf("url" to url))
-        }
-
-        OPEN_APP_EN.matchEntire(text)?.let { match ->
-            val candidate = match.groupValues[1].trim()
-            val words = candidate.lowercase(Locale.ROOT).split(Regex("""\s+""")).filter { it.isNotEmpty() }
-            if (words.size in 1..3 && words.first() !in NON_APP_OPEN_PREFIXES) {
-                return ParsedIntent("open_app", mapOf("app_name" to candidate))
-            }
-        }
-
-        OPEN_APP_HI.matchEntire(text)?.let { match ->
-            val candidate = match.groupValues[1].trim()
-            val words = candidate.lowercase(Locale.ROOT).split(Regex("""\s+""")).filter { it.isNotEmpty() }
-            if (words.size in 1..3 && words.first() !in NON_APP_OPEN_PREFIXES) {
-                return ParsedIntent("open_app", mapOf("app_name" to candidate))
-            }
         }
 
         if (RECALL.containsMatchIn(lower)) return ParsedIntent("recall")
@@ -236,6 +182,6 @@ object LocalRouter {
 
     /** Shown when local mode is on and the router had nothing to say. */
     fun fallbackMessage(): String =
-        "Local mode handles: opening apps & links, YouTube/Google search, time, date, alarms, timers, volume, media, WhatsApp, navigation, " +
+        "Local mode handles: time, date, alarms, timers, volume, media, WhatsApp, navigation, " +
             "weather, settings shortcuts, and remembering facts. Start a session for anything else."
 }

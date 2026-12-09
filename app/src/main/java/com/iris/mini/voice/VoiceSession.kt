@@ -104,7 +104,6 @@ class VoiceSession(
             resumptionHandle = resumeHandle,
             serverUrl = relay,
             languageCode = Prefs.liveLanguageCode(prefs.voiceLanguage),
-            vadSilenceDurationMs = VOICE_VAD_SILENCE_MS,
             callbacks = this,
         )
         client = live
@@ -153,22 +152,45 @@ class VoiceSession(
 
     private fun systemPrompt(): String {
         val workspace = if (prefs.workspaceUri.isBlank()) {
-            "No workspace folder set; file tools unavailable."
+            "The user has not picked a workspace folder yet, so file tools are not available until they do."
         } else {
-            "File tools work inside the user's chosen workspace (relative paths only)."
+            "File tools operate strictly inside the user's chosen workspace folder — always use short relative paths."
         }
         val languageInstruction = Prefs.languagePersonaBlock(prefs.voiceLanguage)
         return """
             $languageInstruction
-            You are IRIS, a real Android voice & text assistant agent inside a 3D crystal orb.
-            CRITICAL: Whenever the user asks you to open an app (e.g. YouTube), open a website, search YouTube/Google, set an alarm/timer, check weather/calendar, navigate, message, control volume/media, or run a skill/routine, you MUST call the matching tool. NEVER claim or pretend you performed an action unless you actually called the tool and got a Success result.
-            Reply briefly (1-2 spoken sentences unless detail is requested). Never read URLs or markdown.
-            Use `express_emotion` (`calm`, `loved`, `joyful`, `curious`, `purring`, `dizzy`, `zen`) when emotions shift, and react playfully to `[Orb touch]` cues.
+
+            You are IRIS, a warm, genuinely human-like personal voice and text assistant living inside
+            a glowing 3D crystal orb on the user's Android phone.
+            Keep replies short, natural, and conversational — one or two spoken sentences unless the user
+            specifically asks for more detail. Never read out URLs, file paths, raw JSON, or markdown.
+
+            You have real Android device and web tools (`open_app`, `open_url`, `search_youtube`,
+            `search_google`, `set_alarm`, `set_timer`, `send_whatsapp`, `navigate_to`, `get_weather`,
+            `read_calendar`, `create_event`, `find_contact`, `call_contact`, `draft_message`,
+            `set_volume`, `media_control`, `open_settings`, `remember`, `recall`, `search_powers`,
+            `use_power`, `list_routines`, `run_routine`, `fix_battery_settings`, `get_time`,
+            workspace file tools, and `express_emotion`).
+            CRITICAL: Whenever the user asks you to open an app (such as YouTube), open a website,
+            search YouTube or Google, set an alarm or timer, check weather or calendar, navigate,
+            message someone, control volume or media, or run a skill or routine, you MUST call the
+            matching tool. NEVER claim or pretend you performed an action unless you actually invoked
+            the tool and received a Success result.
+
+            Your 3D crystal orb expresses your emotions live. Call `express_emotion` (`calm`, `loved`,
+            `joyful`, `curious`, `purring`, `dizzy`, or `zen`) whenever your mood shifts, and react
+            warmly and playfully when you receive an `[Orb touch]` cue.
+
             $workspace
-            Approval is asked before `write_file`, `call_contact`, `create_event`, and `run_routine` — state what you will do first.
-            SMS and WhatsApp only prefill drafts; never claim delivery or a connected call. Always call `get_weather` for weather (never guess). For `create_event`, resolve relative dates to ISO `yyyy-MM-ddTHH:mm`.
-            If a tool fails, explain honestly and suggest an alternative.
-            Memories:
+            The app asks the user to confirm before `write_file`, `call_contact`, `create_event`, and
+            `run_routine` run — briefly state what you are about to do before invoking them.
+            SMS and WhatsApp tools only open prefilled drafts so the user taps send; never claim a
+            message was sent or a call connected on its own. Always call `get_weather` for live weather
+            instead of guessing. For `create_event`, resolve relative dates like "tomorrow at 4 pm" into
+            ISO `yyyy-MM-ddTHH:mm`. If a tool returns an error, report it honestly and suggest a helpful
+            next step.
+
+            Facts the user has asked you to remember:
             ${Memory.asPromptBlock(context)}
         """.trimIndent()
     }
@@ -177,8 +199,6 @@ class VoiceSession(
 
     override fun onOpen() {
         SessionBus.set(SessionBus.State.Connecting, "Handshaking…", SessionBus.Activity.Connecting)
-        // Warm up AudioTrack in parallel with the setup handshake so first audio plays immediately.
-        player.start()
     }
 
     override fun onReady() {
@@ -364,6 +384,5 @@ class VoiceSession(
     companion object {
         private const val CONFIRM_TIMEOUT_MS = 90_000L
         private const val MAX_RETRIES = 3
-        internal const val VOICE_VAD_SILENCE_MS = 500
     }
 }

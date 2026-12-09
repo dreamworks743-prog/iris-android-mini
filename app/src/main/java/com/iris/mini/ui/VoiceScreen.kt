@@ -436,11 +436,16 @@ fun VoiceScreen() {
         val liveSend = SessionBus.sendText
         if (canSendText && liveSend != null) {
             liveSend(cleaned)
-        } else {
-            // Deterministic local intent router runs off the main thread so network tools never block UI
+        } else if (prefs.hasCredentials()) {
+            // Always use Gemini Live 24kHz neural voice + all 30 real tools when configured (never robotic Android TTS)
             SessionBus.append(SessionBus.Role.USER, cleaned)
             SessionBus.finishTurn()
-            val emotionSnapshot = orbEmotion
+            reactionJobHolder[0]?.cancel()
+            orbLiveVoice.sendIdleChat(userMessage = cleaned, currentOrbEmotion = orbEmotion)
+        } else {
+            // No API key configured: fall back to offline LocalRouter
+            SessionBus.append(SessionBus.Role.USER, cleaned)
+            SessionBus.finishTurn()
             scope.launch {
                 val answer = withContext(Dispatchers.IO) { LocalRouter.route(context, cleaned) }
                 if (answer != null) {
@@ -448,10 +453,6 @@ fun VoiceScreen() {
                     SessionBus.finishTurn()
                     if (answer.ok) SessionBus.triggerSuccessPulse()
                     offlineVoice.speak(answer.text)
-                } else if (prefs.hasCredentials()) {
-                    // Conversational Gemini Live reply in real 24kHz neural voice + bidirectional orb morphs
-                    reactionJobHolder[0]?.cancel()
-                    orbLiveVoice.sendIdleChat(userMessage = cleaned, currentOrbEmotion = emotionSnapshot)
                 } else {
                     val fallback = LocalRouter.fallbackMessage()
                     SessionBus.note(fallback)
