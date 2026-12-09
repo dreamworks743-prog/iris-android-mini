@@ -1,0 +1,18 @@
+[
+    {
+        "merged": "com.iris.mini.app-debug-48:/layout_widget_iris.xml.flat",
+        "source": "com.iris.mini.app-main-50:/layout/widget_iris.xml"
+    },
+    {
+        "merged": "com.iris.mini.app-debug-48:/xml_widget_iris_info.xml.flat",
+        "source": "com.iris.mini.app-main-50:/xml/widget_iris_info.xml"
+    },
+    {
+        "merged": "com.iris.mini.app-debug-48:/mipmap-anydpi-v26_ic_launcher.xml.flat",
+        "source": "com.iris.mini.app-main-50:/mipmap-anydpi-v26/ic_launcher.xml"
+    },
+    {
+        "merged": "com.iris.mini.app-debug-48:/drawable_ic_iris_foreground.xml.flat",
+        "source": "com.iris.mini.app-main-50:/drawable/ic_iris_foreground.xml"
+    }
+]
