@@ -2,18 +2,22 @@ package com.iris.mini.voice
 
 import android.content.Context
 import android.util.Log
+import com.iris.mini.data.AuditLog
 import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
+import com.iris.mini.tools.ToolRegistry
 import com.iris.mini.ui.OrbEmotion
 import com.iris.mini.ui.OrbReactionState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONArray
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
@@ -57,9 +61,12 @@ class OrbLiveVoiceEngine(
     private val _aiEmotion = MutableStateFlow<SessionBus.EmotionEvent?>(null)
     val aiEmotion: StateFlow<SessionBus.EmotionEvent?> = _aiEmotion.asStateFlow()
 
+    private val tools = ToolRegistry(context)
+
     private var client: GeminiLiveClient? = null
     private var player: AudioPlayer? = null
     private var pendingTurn: PendingTurn? = null
+    private var awaitingConfirmation = false
     private var currentEmotion: OrbEmotion = OrbEmotion.Calm
     private var currentTurnTranscript = StringBuilder()
     private var recordCurrentTurnInTranscript = false
@@ -192,12 +199,15 @@ class OrbLiveVoiceEngine(
 
         val oldClient: GeminiLiveClient?
         val oldPlayer: AudioPlayer?
+        val hadConfirmation: Boolean
         synchronized(lock) {
             intentionalClose = true
             setupCompleted = false
             isSilentPrewarm = false
             isStreamingAudio = false
             pendingTurn = null
+            hadConfirmation = awaitingConfirmation
+            awaitingConfirmation = false
             currentTurnTranscript.setLength(0)
             oldClient = client
             client = null
@@ -205,6 +215,9 @@ class OrbLiveVoiceEngine(
             player = null
         }
 
+        if (hadConfirmation) {
+            SessionBus.resolveConfirmation(false)
+        }
         runCatching { oldClient?.close() }
         runCatching { oldPlayer?.stop() }
         _amplitude.value = 0f
@@ -298,7 +311,7 @@ class OrbLiveVoiceEngine(
             model = model,
             voice = voice,
             systemPrompt = orbSystemPrompt(),
-            toolDeclarations = emotionToolDeclarations(),
+            toolDeclarations = tools.declarations(),
             resumptionHandle = null,
             serverUrl = relay,
             languageCode = Prefs.liveLanguageCode(prefs.voiceLanguage),
@@ -313,47 +326,26 @@ class OrbLiveVoiceEngine(
         live.connect()
     }
 
-    private fun orbSystemPrompt(): String = """
-        ${Prefs.languagePersonaBlock(prefs.voiceLanguage)}
+    private fun orbSystemPrompt(): String {
+        val workspace = if (prefs.workspaceUri.isBlank()) {
+            "No workspace folder set; file tools unavailable."
+        } else {
+            "File tools work inside the user's chosen workspace (relative paths only)."
+        }
+        return """
+            ${Prefs.languagePersonaBlock(prefs.voiceLanguage)}
 
-        You are IRIS, a warm, witty, human-like companion inside a glowing 3D crystal orb on Android.
-        Be brief and conversational: 1 short sentence for `[Orb touch]` cues, 1–2 sentences for chat. Never read markdown, URLs, emojis, or stage directions.
-        Your orb morphs emotions (`loved` heart, `joyful` star, `purring` blush, `curious` wave, `dizzy` galaxy, `zen` halo, `calm` sphere). React immediately to `[Orb touch]` cues and call `express_emotion` when your mood shifts.
+            You are IRIS, a real Android assistant agent living inside a glowing 3D crystal orb.
+            You have real device and web tools (`open_app`, `open_url`, `search_youtube`, `search_google`, `set_alarm`, `set_timer`, `send_whatsapp`, `navigate_to`, `get_weather`, `read_calendar`, `create_event`, `find_contact`, `call_contact`, `draft_message`, `set_volume`, `media_control`, `open_settings`, `remember`, `recall`, `search_powers`, `use_power`, `list_routines`, `run_routine`, `fix_battery_settings`, `get_time`, file tools, and `express_emotion`).
+            CRITICAL: Whenever the user asks you to open an app (like YouTube), open a website, search, set an alarm/timer, check weather/calendar, message, navigate, or control the phone, you MUST call the matching tool. NEVER claim or pretend you performed an action unless you actually invoked the tool and received a Success result. If a tool returns an Error, report it honestly.
+            $workspace
+            Approval is asked before `write_file`, `call_contact`, `create_event`, and `run_routine`. SMS and WhatsApp only open prefilled drafts.
+            Be brief and conversational: 1 short sentence for `[Orb touch]` cues, 1–2 sentences for chat. Never read markdown, URLs, emojis, or stage directions.
+            Your orb morphs emotions (`loved` heart, `joyful` star, `purring` blush, `curious` wave, `dizzy` galaxy, `zen` halo, `calm` sphere). React immediately to `[Orb touch]` cues and call `express_emotion` when your mood shifts.
 
-        User memory (use subtly only when relevant):
-        ${Memory.asPromptBlock(context)}
-    """.trimIndent()
-
-    private fun emotionToolDeclarations(): JSONArray {
-        val emotions = JSONArray(listOf("calm", "loved", "joyful", "curious", "purring", "dizzy", "zen"))
-        val props = JSONObject()
-            .put(
-                "emotion",
-                JSONObject()
-                    .put("type", "STRING")
-                    .put("enum", emotions)
-                    .put("description", "3D orb emotion shape to display while speaking."),
-            )
-            .put(
-                "reason",
-                JSONObject()
-                    .put("type", "STRING")
-                    .put("description", "Optional short reason for this feeling."),
-            )
-        val decl = JSONObject()
-            .put("name", "express_emotion")
-            .put(
-                "description",
-                "Morph IRIS's 3D particle orb into an emotional shape (heart, star, blush, galaxy, halo, wave, sphere).",
-            )
-            .put(
-                "parameters",
-                JSONObject()
-                    .put("type", "OBJECT")
-                    .put("properties", props)
-                    .put("required", JSONArray().put("emotion")),
-            )
-        return JSONArray().put(decl)
+            User memory (use subtly only when relevant):
+            ${Memory.asPromptBlock(context)}
+        """.trimIndent()
     }
 
     // ---- GeminiLiveClient.Callbacks ----
@@ -539,8 +531,52 @@ class OrbLiveVoiceEngine(
             } else {
                 activeClient.sendToolResponse(id, name, "Unknown emotion '$rawEmotion'.")
             }
-        } else {
-            activeClient.sendToolResponse(id, name, "Tool '$name' is only available during a full voice session.")
+            return
+        }
+
+        // Full 30-tool Android agent execution for text chat (identical safety & audit rules as voice)
+        val summary = tools.describe(name, args)
+        val emotion = synchronized(lock) { currentEmotion }
+        _reaction.value = OrbReactionState.Connecting(emotion, summary)
+        SessionBus.note("tool: $name")
+
+        scope.launch {
+            val needsApproval = tools.requiresConfirmation(name) && prefs.confirmWrites
+            val approved = if (!needsApproval) {
+                true
+            } else {
+                synchronized(lock) { awaitingConfirmation = true }
+                val deferred = SessionBus.requestConfirmation(name, summary)
+                val answer = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { deferred.await() }
+                synchronized(lock) { awaitingConfirmation = false }
+                if (answer == null) {
+                    SessionBus.resolveConfirmation(false)
+                    false
+                } else {
+                    answer
+                }
+            }
+
+            if (!approved) {
+                AuditLog.record(context, name, args.toString(), "Not approved by the user", "denied")
+                val stillAlive = synchronized(lock) { !intentionalClose && client === activeClient }
+                if (stillAlive) {
+                    activeClient.sendToolResponse(id, name, "Error: the user did not approve this action.")
+                }
+                SessionBus.note("Denied: $name")
+                return@launch
+            }
+
+            val result = withContext(Dispatchers.IO) { tools.execute(name, args) }
+            AuditLog.record(context, name, args.toString(), result.text, if (result.ok) "ok" else "error")
+            val stillAlive = synchronized(lock) { !intentionalClose && client === activeClient }
+            if (stillAlive) {
+                activeClient.sendToolResponse(id, name, result.text)
+            }
+            SessionBus.note(result.text)
+            if (result.ok) {
+                SessionBus.triggerSuccessPulse()
+            }
         }
     }
 
@@ -651,6 +687,7 @@ class OrbLiveVoiceEngine(
     companion object {
         private const val TAG = "OrbLiveVoice"
         private const val IDLE_SLEEP_MS = 90_000L
+        private const val CONFIRM_TIMEOUT_MS = 90_000L
 
         internal fun pcmPeakLevel(pcm: ByteArray): Float {
             var peak = 0

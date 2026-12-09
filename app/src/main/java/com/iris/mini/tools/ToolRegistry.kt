@@ -56,6 +56,13 @@ class ToolRegistry(private val context: Context) {
         )
         "run_routine" -> "Run routine '${args.optString("name").ifBlank { "(unnamed)" }}' (executes all safe steps in order)"
         "express_emotion" -> "Expressing ${args.optString("emotion").ifBlank { "calm" }} emotion"
+        "open_app" -> "Opening ${args.optString("app_name").ifBlank { "app" }}…"
+        "open_url" -> "Opening link…"
+        "search_youtube" -> "Searching YouTube for \"${args.optString("query")}\"…"
+        "search_google" -> "Searching Google for \"${args.optString("query")}\"…"
+        "get_weather" -> "Checking weather…"
+        "navigate_to" -> "Opening navigation to ${args.optString("place")}…"
+        "send_whatsapp" -> "Opening WhatsApp for ${args.optString("name")}…"
         else -> "$name ${args.toString().take(120)}"
     }
 
@@ -187,28 +194,70 @@ class ToolRegistry(private val context: Context) {
     }
 
     private fun openApp(requested: String): ToolResult {
-        val wanted = requested.trim().lowercase(Locale.ROOT)
-        if (wanted.isEmpty()) return fail("app_name is required.")
+        val cleaned = requested.trim()
+        if (cleaned.isEmpty()) return fail("app_name is required.")
 
         val pm = context.packageManager
-        val installed = pm.getInstalledApplications(0)
 
-        val match = installed.firstOrNull { info ->
-            val label = runCatching { pm.getApplicationLabel(info).toString() }.getOrDefault("")
-            label.lowercase(Locale.ROOT) == wanted || info.packageName.lowercase(Locale.ROOT).contains(wanted)
-        } ?: return fail(
-            "I could not find an app called '$requested' among the apps this phone shows me. " +
-                "Android hides most installed apps from other apps unless they have a launcher icon."
-        )
+        // 1. Query real launcher activities first — required for Android 11+ <queries> package visibility
+        //    and guarantees we never pick a non-launchable background overlay/stub package.
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val launcherApps = runCatching {
+            pm.queryIntentActivities(launcherIntent, 0).mapNotNull { info ->
+                val act = info.activityInfo ?: return@mapNotNull null
+                val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
+                LaunchableApp(
+                    label = label.ifBlank { act.packageName },
+                    packageName = act.packageName,
+                    activityName = act.name,
+                )
+            }
+        }.getOrDefault(emptyList())
 
-        val launch = pm.getLaunchIntentForPackage(match.packageName)
-            ?: return fail("'$requested' is installed but has no launch screen.")
+        val launcherMatch = findBestAppMatch(cleaned, launcherApps)
+        if (launcherMatch != null) {
+            val launch = pm.getLaunchIntentForPackage(launcherMatch.packageName)
+                ?: Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setClassName(launcherMatch.packageName, launcherMatch.activityName)
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return runCatching {
+                context.startActivity(launch)
+                ToolResult(true, "Success: launched ${launcherMatch.label}.")
+            }.getOrElse { fail("Could not launch ${launcherMatch.label} (${it.message}).") }
+        }
 
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching {
-            context.startActivity(launch)
-            ToolResult(true, "Success: launched $requested.")
-        }.getOrElse { fail("Could not launch $requested (${it.message}).") }
+        // 2. Fallback scan of visible installed packages that actually expose a launch intent
+        val fallbackApps = runCatching {
+            pm.getInstalledApplications(0).mapNotNull { info ->
+                if (pm.getLaunchIntentForPackage(info.packageName) == null) return@mapNotNull null
+                val label = runCatching { pm.getApplicationLabel(info).toString() }.getOrDefault("")
+                LaunchableApp(label = label.ifBlank { info.packageName }, packageName = info.packageName)
+            }
+        }.getOrDefault(emptyList())
+
+        val fallbackMatch = findBestAppMatch(cleaned, fallbackApps)
+        if (fallbackMatch != null) {
+            val launch = pm.getLaunchIntentForPackage(fallbackMatch.packageName)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                return runCatching {
+                    context.startActivity(launch)
+                    ToolResult(true, "Success: launched ${fallbackMatch.label}.")
+                }.getOrElse { fail("Could not launch ${fallbackMatch.label} (${it.message}).") }
+            }
+        }
+
+        // 3. Web fallback for popular web-backed apps (e.g. YouTube on emulators/devices without the APK)
+        val fallbackUrl = webFallbackUrlForApp(cleaned)
+        if (fallbackUrl != null) {
+            val opened = openUrl(fallbackUrl)
+            if (opened.ok) {
+                return ToolResult(true, "Success: $cleaned app is not installed, so I opened $fallbackUrl in the browser.")
+            }
+        }
+
+        return fail("I could not find an app called '$cleaned' on this phone.")
     }
 
     // ---- device / memory ----
@@ -300,6 +349,110 @@ class ToolRegistry(private val context: Context) {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     companion object {
+        internal data class LaunchableApp(
+            val label: String,
+            val packageName: String,
+            val activityName: String = "",
+        )
+
+        private val APP_ALIASES = mapOf(
+            "yt" to "youtube",
+            "you tube" to "youtube",
+            "wa" to "whatsapp",
+            "whats app" to "whatsapp",
+            "insta" to "instagram",
+            "ig" to "instagram",
+            "fb" to "facebook",
+            "gmaps" to "maps",
+            "google maps" to "maps",
+            "playstore" to "play store",
+            "google play" to "play store",
+            "browser" to "chrome",
+        )
+
+        private val KNOWN_PACKAGES = mapOf(
+            "youtube" to "com.google.android.youtube",
+            "whatsapp" to "com.whatsapp",
+            "chrome" to "com.android.chrome",
+            "maps" to "com.google.android.apps.maps",
+            "instagram" to "com.instagram.android",
+            "spotify" to "com.spotify.music",
+            "gmail" to "com.google.android.gm",
+            "telegram" to "org.telegram.messenger",
+            "settings" to "com.android.settings",
+            "play store" to "com.android.vending",
+        )
+
+        private val WEB_FALLBACK_URLS = mapOf(
+            "youtube" to "https://www.youtube.com",
+            "google" to "https://www.google.com",
+            "gmail" to "https://mail.google.com",
+            "maps" to "https://maps.google.com",
+            "instagram" to "https://www.instagram.com",
+            "twitter" to "https://x.com",
+            "x" to "https://x.com",
+            "reddit" to "https://www.reddit.com",
+            "wikipedia" to "https://www.wikipedia.org",
+            "wiki" to "https://www.wikipedia.org",
+        )
+
+        private fun normalizeAppQuery(raw: String): String {
+            val base = raw.trim()
+                .lowercase(Locale.ROOT)
+                .removePrefix("the ")
+                .removeSuffix(" app")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            return APP_ALIASES[base] ?: base
+        }
+
+        private fun compactAlnum(raw: String): String =
+            raw.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+        /** Pure JVM-testable prioritized launcher app matcher. */
+        internal fun findBestAppMatch(requested: String, apps: List<LaunchableApp>): LaunchableApp? {
+            if (apps.isEmpty()) return null
+            val target = normalizeAppQuery(requested)
+            val targetCompact = compactAlnum(target)
+            if (target.isEmpty() || targetCompact.isEmpty()) return null
+
+            val knownPkg = KNOWN_PACKAGES[target]
+
+            // Priority 1: Exact label match
+            apps.firstOrNull { app ->
+                val lbl = app.label.trim().lowercase(Locale.ROOT)
+                lbl == target || compactAlnum(lbl) == targetCompact
+            }?.let { return it }
+
+            // Priority 2: Known exact package name match
+            if (knownPkg != null) {
+                apps.firstOrNull { it.packageName.equals(knownPkg, ignoreCase = true) }?.let { return it }
+            }
+
+            // Priority 3: Label starts with query
+            apps.firstOrNull { app ->
+                val lbl = app.label.trim().lowercase(Locale.ROOT)
+                lbl.startsWith(target) || compactAlnum(lbl).startsWith(targetCompact)
+            }?.let { return it }
+
+            // Priority 4: Label contains query
+            apps.firstOrNull { app ->
+                val lbl = app.label.trim().lowercase(Locale.ROOT)
+                lbl.contains(target) || compactAlnum(lbl).contains(targetCompact)
+            }?.let { return it }
+
+            // Priority 5: Package name contains query
+            return apps.firstOrNull { app ->
+                app.packageName.lowercase(Locale.ROOT).contains(targetCompact)
+            }
+        }
+
+        /** Browser URL fallback when a popular web-backed app is not installed on the device. */
+        internal fun webFallbackUrlForApp(requested: String): String? {
+            val target = normalizeAppQuery(requested)
+            return WEB_FALLBACK_URLS[target]
+        }
+
         private val CONFIRM_REQUIRED = setOf("write_file", "call_contact", "create_event", "run_routine")
 
         private val cachedDeclarations: JSONArray by lazy { JSONArray(DECLARATIONS) }
@@ -322,7 +475,7 @@ class ToolRegistry(private val context: Context) {
 {"name":"open_url","description":"Open a URL in the browser.","parameters":{"type":"OBJECT","properties":{"url":{"type":"STRING","description":"Full URL."}},"required":["url"]}},
 {"name":"search_google","description":"Search Google in the browser.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Query."}},"required":["query"]}},
 {"name":"search_youtube","description":"Search YouTube in the browser.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Query."}},"required":["query"]}},
-{"name":"open_app","description":"Open an installed app by name.","parameters":{"type":"OBJECT","properties":{"app_name":{"type":"STRING","description":"App name."}},"required":["app_name"]}},
+{"name":"open_app","description":"Open an installed app by name (e.g. YouTube, WhatsApp, Chrome, Instagram, Maps, Spotify).","parameters":{"type":"OBJECT","properties":{"app_name":{"type":"STRING","description":"App name."}},"required":["app_name"]}},
 {"name":"get_time","description":"Get current local date and time.","parameters":{"type":"OBJECT","properties":{}}},
 {"name":"remember","description":"Save a durable user fact.","parameters":{"type":"OBJECT","properties":{"text":{"type":"STRING","description":"Short fact."}},"required":["text"]}},
 {"name":"recall","description":"List saved user facts.","parameters":{"type":"OBJECT","properties":{}}},
