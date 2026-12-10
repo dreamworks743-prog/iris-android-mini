@@ -28,23 +28,25 @@ object GeminiLiveModels {
         ) : DiscoveryResult()
     }
 
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
     suspend fun discoverLiveModels(apiKey: String): DiscoveryResult = withContext(Dispatchers.IO) {
         val trimmed = apiKey.trim()
         if (trimmed.isEmpty()) {
             return@withContext DiscoveryResult.Failure(null, "Enter a Gemini API key first.")
         }
 
-        val client = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .build()
-
         val encodedKey = URLEncoder.encode(trimmed, "UTF-8")
         val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$encodedKey"
         val request = Request.Builder().url(url).get().build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val detail = GeminiLiveClient.formatFailure(
@@ -67,8 +69,6 @@ object GeminiLiveModels {
                 apiKey = trimmed,
             )
             DiscoveryResult.Failure(null, "Connection failed: $detail")
-        } finally {
-            runCatching { client.dispatcher.executorService.shutdown() }
         }
     }
 

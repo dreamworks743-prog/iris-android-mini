@@ -228,6 +228,9 @@ fun QuickActionSheet(
     onOpenPowers: () -> Unit,
     onOpenRoutines: () -> Unit,
     onOpenScreenAsk: () -> Unit,
+    onOpenSelfCheck: () -> Unit = {},
+    onOpenMemory: () -> Unit = {},
+    onOpenPresence: () -> Unit = {},
     wakeWordActive: Boolean,
     onToggleWakeWord: () -> Unit,
     onToolResult: (String) -> Unit,
@@ -305,6 +308,10 @@ fun QuickActionSheet(
                         SessionBus.note(msg)
                         onToolResult(msg)
                     },
+                    onOpenStructuredMemory = {
+                        onDismiss()
+                        onOpenMemory()
+                    },
                 )
 
                 QuickActionType.QuickTools -> QuickToolsContent(
@@ -322,6 +329,18 @@ fun QuickActionSheet(
                     onOpenScreenAsk = {
                         onDismiss()
                         onOpenScreenAsk()
+                    },
+                    onOpenSelfCheck = {
+                        onDismiss()
+                        onOpenSelfCheck()
+                    },
+                    onOpenMemory = {
+                        onDismiss()
+                        onOpenMemory()
+                    },
+                    onOpenPresence = {
+                        onDismiss()
+                        onOpenPresence()
                     },
                     onToggleWakeWord = {
                         onToggleWakeWord()
@@ -450,6 +469,7 @@ private fun RememberContent(
     onSaveFact: (String) -> String,
     onForgetFact: (String) -> Unit,
     onClearAll: () -> Unit,
+    onOpenStructuredMemory: () -> Unit,
 ) {
     val context = LocalContext.current
     var fact by remember { mutableStateOf("") }
@@ -519,6 +539,19 @@ private fun RememberContent(
         Text("Save Fact", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
     }
 
+    OutlinedButton(
+        onClick = onOpenStructuredMemory,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .testTag("quick_remember_structured_button"),
+        shape = RoundedCornerShape(12.dp),
+        border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(brush = SolidColor(IrisTurquoise)),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisTurquoise),
+    ) {
+        Text("Open Structured Memory & Conflicts", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+
     feedback?.let {
         Text(text = it, color = IrisGreen, fontSize = 12.sp)
     }
@@ -583,6 +616,9 @@ private fun QuickToolsContent(
     onOpenPowers: () -> Unit,
     onOpenRoutines: () -> Unit,
     onOpenScreenAsk: () -> Unit,
+    onOpenSelfCheck: () -> Unit,
+    onOpenMemory: () -> Unit,
+    onOpenPresence: () -> Unit,
     onToggleWakeWord: () -> Unit,
     onCheckTime: () -> String,
     onListFiles: () -> String,
@@ -642,6 +678,48 @@ private fun QuickToolsContent(
             colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisText),
         ) {
             Text("Read Screen", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedButton(
+            onClick = onOpenSelfCheck,
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+                .testTag("quick_tools_self_check_button"),
+            shape = RoundedCornerShape(12.dp),
+            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(brush = SolidColor(IrisTurquoise)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisTurquoise),
+        ) {
+            Text("Self-Check", fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = onOpenMemory,
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+                .testTag("quick_tools_memory_button"),
+            shape = RoundedCornerShape(12.dp),
+            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(brush = SolidColor(IrisStrokeBright)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisText),
+        ) {
+            Text("Memory", fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = onOpenPresence,
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+                .testTag("quick_tools_presence_button"),
+            shape = RoundedCornerShape(12.dp),
+            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(brush = SolidColor(IrisStrokeBright)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = IrisText),
+        ) {
+            Text("Presence", fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
         }
     }
 

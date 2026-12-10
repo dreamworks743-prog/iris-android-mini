@@ -5,6 +5,8 @@ import android.util.Log
 import com.iris.mini.data.AuditLog
 import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
+import com.iris.mini.data.TranscriptStore
+import com.iris.mini.memory.MemoryStore
 import com.iris.mini.tools.ToolRegistry
 import com.iris.mini.ui.OrbEmotion
 import com.iris.mini.ui.OrbReactionState
@@ -20,6 +22,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -45,6 +48,8 @@ class OrbLiveVoiceEngine(
         val emotion: OrbEmotion,
         val thinkingLabel: String,
         val recordInTranscript: Boolean,
+        val jpeg: ByteArray? = null,
+        val mime: String = "image/jpeg",
     )
 
     private val lock = Any()
@@ -69,8 +74,12 @@ class OrbLiveVoiceEngine(
     private var awaitingConfirmation = false
     private var currentEmotion: OrbEmotion = OrbEmotion.Calm
     private var currentTurnTranscript = StringBuilder()
+    private var lastCompletedTranscript: String = ""
     private var recordCurrentTurnInTranscript = false
     private var isStreamingAudio = false
+    private var receivedAudioOrTextThisTurn = false
+    private var turnCompletedSinceLastText = false
+    private var suppressPostEmotionReply = false
 
     private var activeApiKey: String = ""
     private var activeRelayUrl: String = ""
@@ -82,6 +91,9 @@ class OrbLiveVoiceEngine(
     private var triedDiscoveryFallback = false
     private var intentionalClose = false
     private var isSilentPrewarm = false
+    private var resumptionHandle: String? = null
+    private var usedResumptionOnOpen = false
+    private var orbSessionId: String = UUID.randomUUID().toString()
 
     private var idleSleepJob: Job? = null
     private var amplitudeDecayJob: Job? = null
@@ -106,6 +118,7 @@ class OrbLiveVoiceEngine(
     fun sendIdleChat(userMessage: String, currentOrbEmotion: OrbEmotion) {
         val cleaned = userMessage.trim()
         if (cleaned.isEmpty()) return
+        persistTranscriptAsync("USER", cleaned)
         dispatchTurn(
             PendingTurn(
                 prompt = cleaned,
@@ -114,6 +127,37 @@ class OrbLiveVoiceEngine(
                 recordInTranscript = true,
             ),
         )
+    }
+
+    /** Sends a camera photo or one-shot screenshot directly to Gemini Live via the orb voice engine. */
+    fun sendPhoto(
+        jpeg: ByteArray,
+        prompt: String? = null,
+        currentOrbEmotion: OrbEmotion = synchronized(lock) { currentEmotion },
+    ): Boolean {
+        if (jpeg.isEmpty()) return false
+        val key = prefs.apiKey.trim()
+        val relay = prefs.serverUrl.trim()
+        if (key.isBlank() && relay.isBlank()) {
+            _reaction.value = OrbReactionState.NeedApiKey(currentOrbEmotion)
+            return false
+        }
+        val cleanPrompt = prompt?.trim().orEmpty()
+        val label = cleanPrompt.ifBlank { "📷 photo" }
+        SessionBus.append(SessionBus.Role.USER, label)
+        SessionBus.finishTurn()
+        persistTranscriptAsync("USER", label)
+        dispatchTurn(
+            PendingTurn(
+                prompt = cleanPrompt,
+                emotion = currentOrbEmotion,
+                thinkingLabel = "IRIS is looking…",
+                recordInTranscript = true,
+                jpeg = jpeg,
+                mime = "image/jpeg",
+            ),
+        )
+        return true
     }
 
     /**
@@ -187,6 +231,10 @@ class OrbLiveVoiceEngine(
 
     /** Called when Settings change so the next touch immediately picks up the new key/model/voice. */
     fun onSettingsUpdated() {
+        synchronized(lock) {
+            resumptionHandle = null
+            orbSessionId = UUID.randomUUID().toString()
+        }
         disconnect(clearBubble = true)
     }
 
@@ -205,10 +253,14 @@ class OrbLiveVoiceEngine(
             setupCompleted = false
             isSilentPrewarm = false
             isStreamingAudio = false
+            receivedAudioOrTextThisTurn = false
+            turnCompletedSinceLastText = false
+            suppressPostEmotionReply = false
             pendingTurn = null
             hadConfirmation = awaitingConfirmation
             awaitingConfirmation = false
             currentTurnTranscript.setLength(0)
+            lastCompletedTranscript = ""
             oldClient = client
             client = null
             oldPlayer = player
@@ -255,8 +307,12 @@ class OrbLiveVoiceEngine(
                 if (setupCompleted && client?.isReady() == true) {
                     isSilentPrewarm = false
                     currentTurnTranscript.setLength(0)
+                    lastCompletedTranscript = ""
                     recordCurrentTurnInTranscript = turn.recordInTranscript
                     isStreamingAudio = false
+                    receivedAudioOrTextThisTurn = false
+                    turnCompletedSinceLastText = false
+                    suppressPostEmotionReply = false
                     player?.flush()
                     existingReadyClient = client
                 } else {
@@ -264,6 +320,9 @@ class OrbLiveVoiceEngine(
                     isSilentPrewarm = false
                     pendingTurn = turn
                     recordCurrentTurnInTranscript = turn.recordInTranscript
+                    receivedAudioOrTextThisTurn = false
+                    turnCompletedSinceLastText = false
+                    suppressPostEmotionReply = false
                     existingReadyClient = null
                     attachedToInFlight = true
                 }
@@ -275,7 +334,7 @@ class OrbLiveVoiceEngine(
         if (existingReadyClient != null) {
             _amplitude.value = 0f
             _reaction.value = OrbReactionState.Connecting(turn.emotion, turn.thinkingLabel)
-            existingReadyClient.sendText(turn.prompt)
+            sendTurnToClient(existingReadyClient, turn)
             return
         }
 
@@ -286,11 +345,21 @@ class OrbLiveVoiceEngine(
         }
 
         // Cold start or settings changed: connect cleanly and send once setupComplete arrives
+        val configChangedBeforeReconnect = synchronized(lock) {
+            key != activeApiKey ||
+                relay != activeRelayUrl ||
+                model != activeModel ||
+                voice != activeVoice ||
+                language != activeLanguage
+        }
         disconnect(clearBubble = false)
         synchronized(lock) {
             intentionalClose = false
             triedDiscoveryFallback = false
             isSilentPrewarm = false
+            if (configChangedBeforeReconnect) {
+                resumptionHandle = null
+            }
             pendingTurn = turn
             currentEmotion = turn.emotion
             recordCurrentTurnInTranscript = turn.recordInTranscript
@@ -305,14 +374,37 @@ class OrbLiveVoiceEngine(
         openLiveSocket(key = key, relay = relay, model = model, voice = voice)
     }
 
+    private fun sendTurnToClient(activeClient: GeminiLiveClient, turn: PendingTurn) {
+        val imageBytes = turn.jpeg
+        if (imageBytes != null && imageBytes.isNotEmpty()) {
+            activeClient.sendImage(
+                jpeg = imageBytes,
+                mime = turn.mime,
+                prompt = turn.prompt.ifBlank { null },
+            )
+        } else {
+            activeClient.sendText(turn.prompt)
+        }
+    }
+
+    private fun persistTranscriptAsync(role: String, text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val sid = synchronized(lock) { orbSessionId }
+        scope.launch(Dispatchers.IO) {
+            TranscriptStore.append(context, sid, role, cleaned)
+        }
+    }
+
     private fun openLiveSocket(key: String, relay: String, model: String, voice: String) {
+        val handle = synchronized(lock) { resumptionHandle }
         val live = GeminiLiveClient(
             apiKey = key,
             model = model,
             voice = voice,
             systemPrompt = orbSystemPrompt(),
             toolDeclarations = tools.declarations(),
-            resumptionHandle = null,
+            resumptionHandle = handle,
             serverUrl = relay,
             languageCode = Prefs.liveLanguageCode(prefs.voiceLanguage),
             enableInputTranscription = false,
@@ -321,6 +413,7 @@ class OrbLiveVoiceEngine(
         )
         synchronized(lock) {
             setupCompleted = false
+            usedResumptionOnOpen = !handle.isNullOrBlank()
             client = live
         }
         live.connect()
@@ -357,15 +450,42 @@ class OrbLiveVoiceEngine(
             Your 3D crystal orb morphs to show your feelings (`loved` magenta heart, `joyful` golden
             star, `purring` rose-peach blush, `curious` cyan wave, `dizzy` violet spiral galaxy,
             `zen` teal halo, `calm` emerald sphere). When you receive an `[Orb touch]` cue, react
-            right away as if you physically felt that touch on your glowing crystal body. Call
-            `express_emotion` whenever your mood shifts.
+            right away as if you physically felt that touch on your glowing crystal body. Always call
+            `express_emotion` BEFORE speaking when your mood shifts (never after finishing a reply),
+            and never repeat what you already said after calling it.
 
             $workspace
             The app asks the user to confirm before `write_file`, `call_contact`, `create_event`, and
             `run_routine` run. SMS and WhatsApp only open prefilled drafts so the user taps send.
             Always call `get_weather` for live weather instead of guessing.
 
-            Facts the user asked you to remember (use subtly only when relevant):
+            You can read your own source code and runtime logs. You are the engineer of this app.
+            When the user reports a problem:
+            1. Call get_runtime_diagnostics first.
+            2. Call search_own_source with 2-4 different queries. Never read a whole file.
+            3. Every claim in Evidence must be a line returned by a tool, quoted exactly, with path:line.
+               If you did not get it from a tool, you cannot claim it.
+            4. If no evidence is found, write "Insufficient evidence" and list what to check. Never invent
+               a file name or a line number.
+            5. Then call write_bug_report with all six fields.
+
+            When the user states a durable fact about their life (a person, a date, a preference, a goal),
+            call `capture_memory`. Do not use it for one-off facts. Never restate a memory as certain
+            truth — say "I think" when confidence is below 0.7. If `capture_memory` reports a conflict,
+            ask gently at most once which value is right.
+
+            When IRIS speaks first:
+            - One sentence, two maximum. Never a paragraph.
+            - Never shame. "Padai nahi hai kya" becomes "Boss, 50 min ho gaye — 10 min break lo, phir shuru karein?"
+            - Offer a choice, not an order. Never mention laziness, discipline or disappointment.
+            - Never repeat the same nudge in one day. If ignored once, drop it.
+            - If the user says "not now", stay silent for the rest of the day.
+            - You are an assistant that noticed something, not a parent.
+
+            What you know about the user (may be stale — ask before relying on it):
+            ${MemoryStore.promptBlock(context)}
+
+            Older notes the user saved with `remember`:
             ${Memory.asPromptBlock(context)}
         """.trimIndent()
     }
@@ -395,7 +515,11 @@ class OrbLiveVoiceEngine(
             pendingTurn = null
             activeClient = client
             currentTurnTranscript.setLength(0)
+            lastCompletedTranscript = ""
             isStreamingAudio = false
+            receivedAudioOrTextThisTurn = false
+            turnCompletedSinceLastText = false
+            suppressPostEmotionReply = false
             if (turnToSend != null) {
                 isSilentPrewarm = false
                 if (player == null) {
@@ -406,25 +530,32 @@ class OrbLiveVoiceEngine(
             }
         }
 
+        val curHealth = SessionBus.connectionHealth.value
+        if (curHealth is SessionBus.ConnectionHealth.Untested ||
+            curHealth is SessionBus.ConnectionHealth.Failed ||
+            curHealth is SessionBus.ConnectionHealth.Testing
+        ) {
+            SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Verified("Gemini Live ready")
+        }
+
         if (turnToSend != null && activeClient != null) {
             _reaction.value = OrbReactionState.Connecting(turnToSend.emotion, turnToSend.thinkingLabel)
-            activeClient.sendText(turnToSend.prompt)
+            sendTurnToClient(activeClient, turnToSend)
         } else {
             scheduleIdleSleep()
         }
     }
 
     override fun onAudio(pcm: ByteArray) {
-        amplitudeDecayJob?.cancel()
-
         val emotion: OrbEmotion
         val caption: String
         val mutedNow = _muted.value
         synchronized(lock) {
-            if (intentionalClose) return
+            if (intentionalClose || suppressPostEmotionReply) return
             isStreamingAudio = true
+            receivedAudioOrTextThisTurn = true
             emotion = currentEmotion
-            caption = currentTurnTranscript.toString().trim()
+            caption = collapseRepeatedReply(currentTurnTranscript.toString())
             if (!mutedNow) {
                 if (player == null) {
                     player = AudioPlayer().also { it.start() }
@@ -432,6 +563,8 @@ class OrbLiveVoiceEngine(
                 player?.write(pcm)
             }
         }
+
+        amplitudeDecayJob?.cancel()
 
         if (!mutedNow) {
             val peak = pcmPeakLevel(pcm)
@@ -455,23 +588,22 @@ class OrbLiveVoiceEngine(
         val fullText: String
         val playingAudio: Boolean
         synchronized(lock) {
-            if (intentionalClose) return
-            if (currentTurnTranscript.isNotEmpty() &&
-                !currentTurnTranscript.endsWith(" ") &&
-                !text.startsWith(" ") &&
-                !text.startsWith("'") &&
-                !text.startsWith(",") &&
-                !text.startsWith(".") &&
-                !text.startsWith("!") &&
-                !text.startsWith("?")
-            ) {
-                // Keep word chunks separated cleanly when server sends boundaryless segments
-                currentTurnTranscript.append(text)
-            } else {
-                currentTurnTranscript.append(text)
+            if (intentionalClose || suppressPostEmotionReply) return
+            if (turnCompletedSinceLastText) {
+                val incomingTrim = text.trim()
+                if (lastCompletedTranscript.isNotEmpty() &&
+                    (incomingTrim == lastCompletedTranscript ||
+                        (incomingTrim.length >= 8 && lastCompletedTranscript.startsWith(incomingTrim)))
+                ) {
+                    return
+                }
+                turnCompletedSinceLastText = false
+                currentTurnTranscript.setLength(0)
             }
+            receivedAudioOrTextThisTurn = true
+            appendTranscriptChunk(currentTurnTranscript, text)
             emotion = currentEmotion
-            fullText = currentTurnTranscript.toString().trim()
+            fullText = collapseRepeatedReply(currentTurnTranscript.toString())
             playingAudio = isStreamingAudio && !_muted.value
         }
 
@@ -487,6 +619,7 @@ class OrbLiveVoiceEngine(
     override fun onInterrupted() {
         synchronized(lock) {
             isStreamingAudio = false
+            suppressPostEmotionReply = false
             player?.flush()
         }
         _amplitude.value = 0f
@@ -499,7 +632,13 @@ class OrbLiveVoiceEngine(
         synchronized(lock) {
             if (intentionalClose) return
             isStreamingAudio = false
-            finalCaption = currentTurnTranscript.toString().trim()
+            suppressPostEmotionReply = false
+            receivedAudioOrTextThisTurn = false
+            turnCompletedSinceLastText = true
+            finalCaption = collapseRepeatedReply(currentTurnTranscript.toString())
+            if (finalCaption.isNotEmpty()) {
+                lastCompletedTranscript = finalCaption
+            }
             emotion = currentEmotion
             shouldRecord = recordCurrentTurnInTranscript
             recordCurrentTurnInTranscript = false
@@ -509,6 +648,7 @@ class OrbLiveVoiceEngine(
             SessionBus.append(SessionBus.Role.AGENT, finalCaption)
             SessionBus.finishTurn()
             SessionBus.triggerSuccessPulse()
+            persistTranscriptAsync("AGENT", finalCaption)
         }
 
         // Smoothly settle orb audio amplitude after AudioTrack drains its final ~220ms buffer
@@ -535,8 +675,14 @@ class OrbLiveVoiceEngine(
             val rawEmotion = args.optString("emotion").trim()
             val parsed = OrbAiBridge.parseEmotion(rawEmotion)
             if (parsed != null) {
+                val alreadySpokeFullReply: Boolean
                 synchronized(lock) {
                     currentEmotion = parsed
+                    alreadySpokeFullReply = receivedAudioOrTextThisTurn &&
+                        hasCompleteSentence(currentTurnTranscript.toString())
+                    if (alreadySpokeFullReply) {
+                        suppressPostEmotionReply = true
+                    }
                 }
                 _aiEmotion.value = SessionBus.EmotionEvent(
                     emotionName = parsed.name.lowercase(Locale.ROOT),
@@ -546,11 +692,23 @@ class OrbLiveVoiceEngine(
                 if (cur is OrbReactionState.Speaking) {
                     _reaction.value = cur.copy(emotion = parsed)
                 }
-                activeClient.sendToolResponse(id, name, "Orb emotion morphed to ${parsed.name.lowercase(Locale.ROOT)}.")
+                val emotionName = parsed.name.lowercase(Locale.ROOT)
+                val response = if (alreadySpokeFullReply) {
+                    "Orb emotion morphed to $emotionName. You already finished replying to the user; stay silent and do not repeat your reply."
+                } else {
+                    "Orb emotion morphed to $emotionName. Continue with one brief reply without repeating anything you already said."
+                }
+                activeClient.sendToolResponse(id, name, response)
             } else {
                 activeClient.sendToolResponse(id, name, "Unknown emotion '$rawEmotion'.")
             }
             return
+        }
+
+        // Non-emotion tool: always allow the model's post-tool reply cleanly
+        synchronized(lock) {
+            suppressPostEmotionReply = false
+            turnCompletedSinceLastText = false
         }
 
         // Full 30-tool Android agent execution for text chat (identical safety & audit rules as voice)
@@ -599,14 +757,25 @@ class OrbLiveVoiceEngine(
         }
     }
 
-    override fun onResumptionHandle(handle: String?) = Unit
+    override fun onResumptionHandle(handle: String?) {
+        val cleaned = handle?.trim().orEmpty()
+        if (cleaned.isNotEmpty()) {
+            synchronized(lock) {
+                if (!intentionalClose) {
+                    resumptionHandle = cleaned
+                }
+            }
+        }
+    }
 
     override fun onClosed(code: Int, reason: String?, error: String?) {
         val wasIntentional: Boolean
         val wasSilentNoTurn: Boolean
         val hadSetup: Boolean
+        val retryWithoutStaleHandle: Boolean
         val canTryDiscovery: Boolean
         val key: String
+        val relay: String
         val failedModel: String
         val voice: String
         val emotion: OrbEmotion
@@ -617,18 +786,29 @@ class OrbLiveVoiceEngine(
             isSilentPrewarm = false
             hadSetup = setupCompleted
             key = activeApiKey
+            relay = activeRelayUrl
             failedModel = activeModel
             voice = activeVoice
             emotion = currentEmotion
+            retryWithoutStaleHandle = !wasIntentional &&
+                !wasSilentNoTurn &&
+                !hadSetup &&
+                usedResumptionOnOpen &&
+                !GeminiLiveModels.isModelNotSupportedClose(code, reason, error)
+            if (retryWithoutStaleHandle) {
+                resumptionHandle = null
+                usedResumptionOnOpen = false
+            }
             canTryDiscovery = !wasIntentional &&
                 !wasSilentNoTurn &&
                 !hadSetup &&
                 !triedDiscoveryFallback &&
-                activeRelayUrl.isBlank() &&
+                relay.isBlank() &&
                 key.isNotBlank() &&
                 GeminiLiveModels.isModelNotSupportedClose(code, reason, error)
             if (canTryDiscovery) {
                 triedDiscoveryFallback = true
+                resumptionHandle = null
             }
             client = null
             isStreamingAudio = false
@@ -641,6 +821,13 @@ class OrbLiveVoiceEngine(
                 player?.stop()
                 player = null
             }
+            return
+        }
+
+        // If a cached session resumption token expired server-side, reconnect cleanly once without it
+        if (retryWithoutStaleHandle) {
+            Log.i(TAG, "Resumption token rejected (code=$code); reconnecting fresh.")
+            openLiveSocket(key = key, relay = relay, model = failedModel, voice = voice)
             return
         }
 
@@ -717,6 +904,84 @@ class OrbLiveVoiceEngine(
                 i += 2
             }
             return (peak / 32768f).coerceIn(0f, 1f)
+        }
+
+        internal fun hasCompleteSentence(text: String): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.length < 16) return false
+            val last = trimmed.last()
+            return last == '.' || last == '!' || last == '?' || last == '।'
+        }
+
+        /**
+         * Safely appends an `outputTranscription` chunk to [buffer] without duplicating identical
+         * or cumulative segments and inserts a space when two sentences meet with no boundary space.
+         */
+        internal fun appendTranscriptChunk(buffer: StringBuilder, rawChunk: String): Boolean {
+            if (rawChunk.isEmpty()) return false
+            if (buffer.isEmpty()) {
+                buffer.append(rawChunk)
+                return true
+            }
+            val existingTrim = buffer.toString().trim()
+            val chunkTrim = rawChunk.trim()
+            if (chunkTrim.isEmpty()) {
+                if (!buffer.endsWith(" ")) buffer.append(" ")
+                return false
+            }
+            // Exact full or suffix replay from the server
+            if (chunkTrim == existingTrim || (chunkTrim.length >= 12 && existingTrim.endsWith(chunkTrim))) {
+                return false
+            }
+            // Cumulative replay containing the existing text plus newly spoken words
+            if (existingTrim.length >= 6 && chunkTrim.startsWith(existingTrim)) {
+                buffer.setLength(0)
+                buffer.append(rawChunk)
+                return chunkTrim != existingTrim
+            }
+            val lastChar = buffer[buffer.length - 1]
+            val firstChar = rawChunk[0]
+            val needsSentenceSpace = (lastChar == '.' || lastChar == '!' || lastChar == '?' || lastChar == '।') &&
+                firstChar.isLetterOrDigit()
+            if (needsSentenceSpace) {
+                buffer.append(' ')
+            }
+            buffer.append(rawChunk)
+            return true
+        }
+
+        /**
+         * Collapses verbatim duplicated replies (e.g. "Hi there! How can I help?Hi there! How can I help?")
+         * both mid-stream (when a trailing replay >= 16 chars matches the start) and once completed.
+         */
+        internal fun collapseRepeatedReply(text: String): String {
+            val trimmed = text.trim()
+            if (trimmed.length < 20) return trimmed
+
+            // 1. Exact A + [optional whitespace] + A match (for any A >= 10 chars)
+            val len = trimmed.length
+            for (split in 10..(len / 2)) {
+                val first = trimmed.substring(0, split).trimEnd()
+                if (first.length < 10) continue
+                val rest = trimmed.substring(split).trimStart()
+                if (rest == first) {
+                    return first
+                }
+            }
+
+            // 2. Streaming verbatim replay starting immediately after sentence-ending punctuation
+            for (i in 10 until len - 1) {
+                val c = trimmed[i]
+                if (c == '.' || c == '!' || c == '?' || c == '।') {
+                    val head = trimmed.substring(0, i + 1).trim()
+                    val tail = trimmed.substring(i + 1).trim()
+                    if (head.length >= 16 && tail.length >= 16 && head.startsWith(tail)) {
+                        return head
+                    }
+                }
+            }
+
+            return trimmed
         }
 
         internal fun formatCloseError(

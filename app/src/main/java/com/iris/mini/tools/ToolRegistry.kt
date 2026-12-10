@@ -6,9 +6,12 @@ import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import com.iris.mini.data.Memory
 import com.iris.mini.data.RoutineStore
+import com.iris.mini.memory.MemoryTools
 import com.iris.mini.powers.PowersCatalog
 import com.iris.mini.powers.PowersRuntime
+import com.iris.mini.presence.PresenceTools
 import com.iris.mini.routines.RoutineRunner
+import com.iris.mini.selfmodel.SelfTools
 import com.iris.mini.voice.OrbAiBridge
 import com.iris.mini.voice.SessionBus
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +38,9 @@ class ToolRegistry(private val context: Context) {
 
     private val device = DeviceTools(context)
     private val weather = WeatherTool(context)
+    private val selfTools = SelfTools(context)
+    private val memoryTools = MemoryTools(context)
+    private val presenceTools = PresenceTools(context)
 
     fun declarations(): JSONArray = cachedDeclarations
 
@@ -63,6 +69,17 @@ class ToolRegistry(private val context: Context) {
         "get_weather" -> "Checking weather…"
         "navigate_to" -> "Opening navigation to ${args.optString("place")}…"
         "send_whatsapp" -> "Opening WhatsApp for ${args.optString("name")}…"
+        "search_own_source" -> "Searching IRIS source for \"${args.optString("query")}\"…"
+        "read_own_file" -> "Reading ${args.optString("path")}…"
+        "get_runtime_diagnostics" -> "Collecting runtime diagnostics…"
+        "write_bug_report" -> "Writing bug report \"${args.optString("title")}\"…"
+        "capture_memory" -> "Saving memory (${args.optString("predicate")})…"
+        "memory_search" -> "Searching memory for \"${args.optString("query")}\"…"
+        "memory_about" -> "Checking memories about ${args.optString("person")}…"
+        "memory_forget" -> "Forgetting memory for ${args.optString("subject")}…"
+        "presence_status" -> "Checking Presence status…"
+        "presence_nudge" -> "Delivering gentle nudge…"
+        "presence_set_quiet" -> "Updating Presence quiet hours…"
         else -> "$name ${args.toString().take(120)}"
     }
 
@@ -106,6 +123,39 @@ class ToolRegistry(private val context: Context) {
             )
             "list_routines" -> listRoutines()
             "run_routine" -> runRoutine(args.optString("name"))
+            "search_own_source" -> selfTools.searchOwnSource(args.optString("query"), args.optInt("limit", 5))
+            "read_own_file" -> selfTools.readOwnFile(
+                path = args.optString("path"),
+                fromLine = args.optInt("from_line", 1),
+                toLine = args.optInt("to_line", 60),
+            )
+            "get_runtime_diagnostics" -> selfTools.getRuntimeDiagnostics()
+            "write_bug_report" -> selfTools.writeBugReport(
+                title = args.optString("title"),
+                symptom = args.optString("symptom"),
+                evidence = args.optString("evidence"),
+                rootCause = args.optString("root_cause"),
+                fix = args.optString("fix"),
+                verify = args.optString("verify"),
+            )
+            "capture_memory" -> memoryTools.captureMemory(
+                subject = args.optString("subject"),
+                predicate = args.optString("predicate"),
+                value = args.optString("object"),
+                confidence = args.optDouble("confidence", 0.8),
+            )
+            "memory_search" -> memoryTools.memorySearch(args.optString("query"))
+            "memory_about" -> memoryTools.memoryAbout(args.optString("person"))
+            "memory_forget" -> memoryTools.memoryForget(
+                subject = args.optString("subject"),
+                predicate = args.optString("predicate"),
+            )
+            "presence_status" -> presenceTools.presenceStatus()
+            "presence_nudge" -> presenceTools.presenceNudge(args.optString("text"))
+            "presence_set_quiet" -> presenceTools.presenceSetQuiet(
+                startHour = args.optInt("start_hour", 23),
+                endHour = args.optInt("end_hour", 7),
+            )
             else -> fail("Unknown tool '$name'.")
         }
     } catch (t: Throwable) {
@@ -173,8 +223,8 @@ class ToolRegistry(private val context: Context) {
     // ---- web ----
 
     private fun openUrl(rawUrl: String): ToolResult {
-        val url = rawUrl.trim().let { if (it.startsWith("http")) it else "https://$it" }
-        if (url.length < 10) return fail("That does not look like a URL.")
+        val url = sanitizeHttpUrl(rawUrl)
+            ?: return fail("That does not look like a valid web URL (only http and https links are allowed).")
 
         val intent = CustomTabsIntent.Builder().setShowTitle(true).build().intent
         intent.data = Uri.parse(url)
@@ -199,22 +249,18 @@ class ToolRegistry(private val context: Context) {
 
         val pm = context.packageManager
 
-        // 1. Query real launcher activities first — required for Android 11+ <queries> package visibility
-        //    and guarantees we never pick a non-launchable background overlay/stub package.
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val launcherApps = runCatching {
-            pm.queryIntentActivities(launcherIntent, 0).mapNotNull { info ->
-                val act = info.activityInfo ?: return@mapNotNull null
-                val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
-                LaunchableApp(
-                    label = label.ifBlank { act.packageName },
-                    packageName = act.packageName,
-                    activityName = act.name,
-                )
-            }
-        }.getOrDefault(emptyList())
+        // 1. Query real launcher activities first (60s TTL cache to avoid repeated binder IPC,
+        //    with automatic refresh on cache miss so newly installed apps still open immediately).
+        val cached = cachedLauncherApps
+        val now = System.currentTimeMillis()
+        val fromCache = cached != null && (now - cached.first) < LAUNCHER_CACHE_TTL_MS
+        val initialApps = if (fromCache) cached!!.second else queryLauncherApps(pm, now)
 
-        val launcherMatch = findBestAppMatch(cleaned, launcherApps)
+        var launcherMatch = findBestAppMatch(cleaned, initialApps)
+        if (launcherMatch == null && fromCache) {
+            val refreshedApps = queryLauncherApps(pm, now)
+            launcherMatch = findBestAppMatch(cleaned, refreshedApps)
+        }
         if (launcherMatch != null) {
             val launch = pm.getLaunchIntentForPackage(launcherMatch.packageName)
                 ?: Intent(Intent.ACTION_MAIN)
@@ -258,6 +304,23 @@ class ToolRegistry(private val context: Context) {
         }
 
         return fail("I could not find an app called '$cleaned' on this phone.")
+    }
+
+    private fun queryLauncherApps(pm: android.content.pm.PackageManager, nowMs: Long): List<LaunchableApp> {
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching {
+            pm.queryIntentActivities(launcherIntent, 0).mapNotNull { info ->
+                val act = info.activityInfo ?: return@mapNotNull null
+                val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
+                LaunchableApp(
+                    label = label.ifBlank { act.packageName },
+                    packageName = act.packageName,
+                    activityName = act.name,
+                )
+            }
+        }.getOrDefault(emptyList())
+        cachedLauncherApps = nowMs to apps
+        return apps
     }
 
     // ---- device / memory ----
@@ -349,6 +412,27 @@ class ToolRegistry(private val context: Context) {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     companion object {
+        private const val LAUNCHER_CACHE_TTL_MS = 60_000L
+        @Volatile private var cachedLauncherApps: Pair<Long, List<LaunchableApp>>? = null
+        private val SCHEME_PREFIX_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:""")
+
+        /** Strictly validates http/https URLs (or bare domains prefixed with https://) and rejects dangerous schemes. */
+        internal fun sanitizeHttpUrl(rawUrl: String): String? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+            val candidate = if (SCHEME_PREFIX_REGEX.containsMatchIn(trimmed)) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }.replace(" ", "%20")
+            val uri = runCatching { java.net.URI(candidate) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = uri.host?.trim().orEmpty()
+            if (host.isEmpty() || !host.contains('.')) return null
+            return candidate
+        }
+
         internal data class LaunchableApp(
             val label: String,
             val packageName: String,
@@ -501,7 +585,18 @@ class ToolRegistry(private val context: Context) {
 {"name":"read_calendar","description":"Read the user's upcoming Android calendar events.","parameters":{"type":"OBJECT","properties":{"days":{"type":"INTEGER","description":"Number of days ahead to check (1 to 30, default 1)."}}}},
 {"name":"create_event","description":"Open the calendar app prefilled with a new event for the user to save. Asks confirmation first; resolve relative dates into ISO format.","parameters":{"type":"OBJECT","properties":{"title":{"type":"STRING","description":"Event title."},"start":{"type":"STRING","description":"Start date and time in ISO format yyyy-MM-ddTHH:mm."},"minutes":{"type":"INTEGER","description":"Duration in minutes (default 60)."},"location":{"type":"STRING","description":"Optional event location."}},"required":["title","start"]}},
 {"name":"list_routines","description":"List the user's saved multi-step automation routines.","parameters":{"type":"OBJECT","properties":{}}},
-{"name":"run_routine","description":"Execute a saved multi-step routine by name. Asks the user for confirmation first.","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Exact name of the saved routine to run."}},"required":["name"]}}
+{"name":"run_routine","description":"Execute a saved multi-step routine by name. Asks the user for confirmation first.","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING","description":"Exact name of the saved routine to run."}},"required":["name"]}},
+{"name":"search_own_source","description":"Read-only search over IRIS's own bundled Kotlin source symbols and surrounding lines.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Keywords or symbol name to search in IRIS's source code."},"limit":{"type":"INTEGER","description":"Max matching blocks to return (1 to 5, default 5)."}},"required":["query"]}},
+{"name":"read_own_file","description":"Read numbered lines (capped at 120 lines) from one of IRIS's own bundled source files under source/.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING","description":"Relative path starting with source/ and ending with .kt."},"from_line":{"type":"INTEGER","description":"1-based starting line number."},"to_line":{"type":"INTEGER","description":"1-based ending line number (max 120 lines from from_line)."}},"required":["path","from_line","to_line"]}},
+{"name":"get_runtime_diagnostics","description":"Read live IRIS runtime diagnostics (version, session state, model, voice, DB counts, recent audit rows, last crash).","parameters":{"type":"OBJECT","properties":{}}},
+{"name":"write_bug_report","description":"Write an evidence-backed Markdown bug report to app storage and copy it to the clipboard.","parameters":{"type":"OBJECT","properties":{"title":{"type":"STRING","description":"Short bug report title."},"symptom":{"type":"STRING","description":"Observed user symptom."},"evidence":{"type":"STRING","description":"Exact path:line quotes returned by tools (never invented)."},"root_cause":{"type":"STRING","description":"Root cause with confidence: high, medium, or low."},"fix":{"type":"STRING","description":"Minimal targeted fix."},"verify":{"type":"STRING","description":"How to verify the fix."}},"required":["title","symptom","evidence","root_cause","fix","verify"]}},
+{"name":"capture_memory","description":"Save a durable structured fact about the user, a person, a date, a preference, or a goal. Flags contradictions instead of overwriting.","parameters":{"type":"OBJECT","properties":{"subject":{"type":"STRING","description":"Entity key like user, person:rahul, boss:rahul, or project:iris."},"predicate":{"type":"STRING","description":"Fact attribute like exam_date, works_at, prefers, or study_goal."},"object":{"type":"STRING","description":"Fact value to remember."},"confidence":{"type":"NUMBER","description":"Confidence 0.1 to 1.0 (default 0.8)."}},"required":["subject","predicate","object"]}},
+{"name":"memory_search","description":"Search structured long-term memories by keyword.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING","description":"Keyword to search across subjects, predicates, and values."}},"required":["query"]}},
+{"name":"memory_about","description":"Retrieve saved role, notes, and structured facts about a specific person.","parameters":{"type":"OBJECT","properties":{"person":{"type":"STRING","description":"Person name to look up."}},"required":["person"]}},
+{"name":"memory_forget","description":"Delete one structured memory key or all memories for a subject.","parameters":{"type":"OBJECT","properties":{"subject":{"type":"STRING","description":"Subject key to forget."},"predicate":{"type":"STRING","description":"Optional predicate key; omit to forget the whole subject."}},"required":["subject"]}},
+{"name":"presence_status","description":"Check current Presence signals (foreground app category, duration, screen, headphones) and whether Presence would speak right now.","parameters":{"type":"OBJECT","properties":{}}},
+{"name":"presence_nudge","description":"Manually deliver one gentle, non-shaming Presence nudge line right now.","parameters":{"type":"OBJECT","properties":{"text":{"type":"STRING","description":"Short one-sentence gentle nudge."}},"required":["text"]}},
+{"name":"presence_set_quiet","description":"Update the Presence quiet-hours window (24-hour clock, wraps midnight).","parameters":{"type":"OBJECT","properties":{"start_hour":{"type":"INTEGER","description":"Quiet window start hour (0 to 23)."},"end_hour":{"type":"INTEGER","description":"Quiet window end hour (0 to 23)."}},"required":["start_hour","end_hour"]}}
 ]"""
     }
 }

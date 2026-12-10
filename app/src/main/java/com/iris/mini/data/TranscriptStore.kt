@@ -133,11 +133,12 @@ object TranscriptStore {
         runCatching { IrisDb.get(context).writableDatabase.delete("transcript", null, null) }
     }
 
-    /** DPDP single-action wipe: clears transcript, audit log, and saved memory together. */
+    /** DPDP single-action wipe: clears transcript, audit log, and all saved memory together. */
     fun deleteAllUserData(context: Context) {
         clear(context)
         AuditLog.clear(context)
         Memory.clear(context)
+        com.iris.mini.memory.MemoryStore.forgetAll(context)
     }
 
     internal fun cutoffMillis(keepDays: Int, nowMs: Long = System.currentTimeMillis()): Long =

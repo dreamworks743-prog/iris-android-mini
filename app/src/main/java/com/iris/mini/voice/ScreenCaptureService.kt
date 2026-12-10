@@ -150,9 +150,10 @@ class ScreenCaptureService : Service() {
 
             mainHandler.post {
                 if (jpeg != null && hasJpegHeader(jpeg)) {
-                    val sent = SessionBus.sendPhoto?.invoke(jpeg, prompt) ?: false
+                    val sent = (SessionBus.sendPhoto?.invoke(jpeg, prompt) == true) ||
+                        (SessionBus.sendOrbPhoto?.invoke(jpeg, prompt) == true)
                     if (!sent) {
-                        SessionBus.note("Error: start a session first.")
+                        SessionBus.note("Error: add a Gemini API key in Settings or start a session first.")
                     }
                 } else {
                     SessionBus.note("Error: could not capture a screen frame.")

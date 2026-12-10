@@ -2,6 +2,7 @@ package com.iris.mini.tools
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -180,23 +181,25 @@ class DeviceTools(private val context: Context) {
         val now = System.currentTimeMillis()
         val end = now + days * 24L * 60L * 60L * 1000L
 
+        val uriBuilder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(uriBuilder, now)
+        ContentUris.appendId(uriBuilder, end)
+
         val projection = arrayOf(
-            CalendarContract.Events.TITLE,
-            CalendarContract.Events.DTSTART,
-            CalendarContract.Events.DTEND,
-            CalendarContract.Events.EVENT_LOCATION,
+            CalendarContract.Instances.TITLE,
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.END,
+            CalendarContract.Instances.EVENT_LOCATION,
         )
-        val selection = "${CalendarContract.Events.DTSTART} >= ? AND ${CalendarContract.Events.DTSTART} <= ?"
-        val selectionArgs = arrayOf(now.toString(), end.toString())
-        val sortOrder = "${CalendarContract.Events.DTSTART} ASC"
+        val sortOrder = "${CalendarContract.Instances.BEGIN} ASC"
 
         val rows = mutableListOf<String>()
         val queryError = runCatching {
             context.contentResolver.query(
-                CalendarContract.Events.CONTENT_URI,
+                uriBuilder.build(),
                 projection,
-                selection,
-                selectionArgs,
+                null,
+                null,
                 sortOrder,
             )?.use { cursor ->
                 while (cursor.moveToNext() && rows.size < MAX_CALENDAR_ROWS) {

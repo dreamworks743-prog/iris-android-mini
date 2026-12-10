@@ -498,4 +498,22 @@ object IrisIcons {
             }
         }
     }
+
+    val SelfCheck: ImageVector by lazy {
+        lineIcon("IrisSelfCheck") {
+            path(
+                stroke = stroke,
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(3.5f, 12f)
+                horizontalLineTo(7f)
+                lineTo(9.5f, 6.5f)
+                lineTo(13.5f, 17.5f)
+                lineTo(16.2f, 12f)
+                horizontalLineTo(20.5f)
+            }
+        }
+    }
 }

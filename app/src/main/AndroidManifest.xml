@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -16,6 +17,9 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <!-- Lets open_app see apps that have a launcher entry, without QUERY_ALL_PACKAGES. -->
     <queries>
@@ -91,6 +95,14 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="com.iris.mini.ACTION_RUN_ROUTINE" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".presence.PresenceSnoozeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.iris.mini.ACTION_PRESENCE_SNOOZE" />
             </intent-filter>
         </receiver>
 

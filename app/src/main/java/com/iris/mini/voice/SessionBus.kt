@@ -81,6 +81,10 @@ object SessionBus {
     @Volatile
     var sendPhoto: ((ByteArray, String?) -> Boolean)? = null
 
+    /** Set by VoiceScreen so ScreenCaptureService can route one-shot screenshots through OrbLiveVoiceEngine when mic is off. */
+    @Volatile
+    var sendOrbPhoto: ((ByteArray, String?) -> Boolean)? = null
+
     private var nextId = 1L
 
     fun set(
@@ -135,9 +139,24 @@ object SessionBus {
         messages.update { current ->
             val last = current.lastOrNull()
             if (last != null && last.role == role && !last.final) {
-                current.dropLast(1) + last.copy(text = last.text + chunk)
+                val updatedText = if (role == Role.AGENT) {
+                    val buf = StringBuilder(last.text)
+                    OrbLiveVoiceEngine.appendTranscriptChunk(buf, chunk)
+                    val collapsed = OrbLiveVoiceEngine.collapseRepeatedReply(buf.toString())
+                    // Preserve trailing space for streaming word chunks like "Hello " + "world"
+                    if (buf.endsWith(" ") && collapsed == buf.toString().trim()) "$collapsed " else collapsed
+                } else {
+                    last.text + chunk
+                }
+                current.dropLast(1) + last.copy(text = updatedText)
             } else {
-                current + Message(nextId++, role, chunk, final = false)
+                val initialText = if (role == Role.AGENT) {
+                    val collapsed = OrbLiveVoiceEngine.collapseRepeatedReply(chunk)
+                    if (chunk.endsWith(" ") && collapsed == chunk.trim()) "$collapsed " else collapsed
+                } else {
+                    chunk
+                }
+                current + Message(nextId++, role, initialText, final = false)
             }
         }
     }

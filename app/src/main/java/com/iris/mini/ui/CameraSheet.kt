@@ -142,7 +142,7 @@ fun CameraSheet(
                 text = if (sessionLive) {
                     "Snap a bill, object, or sign — or pick one from your gallery."
                 } else {
-                    "Start a voice session first so IRIS can look at your photo and answer aloud."
+                    "Add a Gemini API key in Settings so IRIS can look at your photo and answer aloud."
                 },
                 color = if (sessionLive) IrisMuted else IrisAmber,
                 fontSize = 12.sp,
@@ -170,7 +170,7 @@ fun CameraSheet(
                 Button(
                     onClick = {
                         if (!sessionLive) {
-                            onError("Error: start a session first.")
+                            onError("Add a Gemini API key in Settings first.")
                             return@Button
                         }
                         val hasCam = ContextCompat.checkSelfPermission(
@@ -200,7 +200,7 @@ fun CameraSheet(
                 OutlinedButton(
                     onClick = {
                         if (!sessionLive) {
-                            onError("Error: start a session first.")
+                            onError("Add a Gemini API key in Settings first.")
                             return@OutlinedButton
                         }
                         galleryLauncher.launch(

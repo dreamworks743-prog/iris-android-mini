@@ -13,8 +13,8 @@ android {
         applicationId = "com.iris.mini"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.6.3-upgrade"
+        versionCode = 10
+        versionName = "0.7.0-upgrade"
     }
 
     buildTypes {

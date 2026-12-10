@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.iris.mini.data.Prefs
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 
 /**
  * The one folder the assistant is allowed to touch.
@@ -17,6 +19,7 @@ import com.iris.mini.data.Prefs
 object Workspace {
 
     private const val MAX_READ_CHARS = 8000
+    private const val MAX_READ_BYTES = 32_768
 
     fun set(context: Context, uri: Uri): Boolean = runCatching {
         context.contentResolver.takePersistableUriPermission(
@@ -85,14 +88,41 @@ object Workspace {
 
     fun readText(context: Context, file: DocumentFile): String? = runCatching {
         context.contentResolver.openInputStream(file.uri)?.use { stream ->
-            val text = String(stream.readBytes(), Charsets.UTF_8)
-            if (text.length > MAX_READ_CHARS) {
-                text.take(MAX_READ_CHARS) + "\n…(truncated at $MAX_READ_CHARS characters)"
-            } else {
-                text
-            }
+            readBoundedText(stream)
         }
     }.getOrNull()
+
+    /** Streams at most [maxBytes] bytes from [stream] so oversized files never cause OOM. */
+    internal fun readBoundedText(
+        stream: InputStream,
+        maxBytes: Int = MAX_READ_BYTES,
+        maxChars: Int = MAX_READ_CHARS,
+    ): String {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 4096))
+        val buf = ByteArray(4096)
+        var remaining = maxBytes
+        var bytesTruncated = false
+
+        while (true) {
+            val toRead = if (remaining > 0) minOf(buf.size, remaining) else 1
+            val read = stream.read(buf, 0, toRead)
+            if (read == -1) break
+            if (remaining > 0) {
+                out.write(buf, 0, read)
+                remaining -= read
+            } else {
+                bytesTruncated = true
+                break
+            }
+        }
+
+        val text = String(out.toByteArray(), Charsets.UTF_8)
+        return when {
+            text.length > maxChars -> text.take(maxChars) + "\n…(truncated at $maxChars characters)"
+            bytesTruncated -> text + "\n…(truncated at $maxBytes bytes)"
+            else -> text
+        }
+    }
 
     fun writeText(context: Context, file: DocumentFile, content: String): Boolean = runCatching {
         context.contentResolver.openOutputStream(file.uri, "wt")?.use { stream ->

@@ -191,7 +191,9 @@ class WakeWordService : Service() {
 
         SessionBus.note("Wake word detected — starting IRIS.")
         shutdownAndDisable(disablePref = false)
-        VoiceSessionService.start(applicationContext)
+        if (!VoiceSessionService.start(applicationContext)) {
+            SessionBus.note("Open IRIS to finish starting voice after wake word.")
+        }
         return true
     }
 

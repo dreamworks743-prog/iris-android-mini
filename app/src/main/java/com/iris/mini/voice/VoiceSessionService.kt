@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Owns the voice session so it survives the screen being off or the app being backgrounded.
@@ -75,7 +76,16 @@ class VoiceSessionService : Service() {
             return
         }
 
-        session = VoiceSession(applicationContext, prefs, scope).also { it.start() }
+        session = VoiceSession(
+            context = applicationContext,
+            prefs = prefs,
+            scope = scope,
+            onFatalClose = {
+                scope.launch {
+                    shutdown(resetStatus = false)
+                }
+            },
+        ).also { it.start() }
     }
 
     private fun startInForeground(notification: Notification) {
@@ -125,11 +135,14 @@ class VoiceSessionService : Service() {
             .build()
     }
 
-    private fun shutdown() {
-        session?.stop()
+    private fun shutdown(resetStatus: Boolean = true) {
+        val current = session
         session = null
-        SessionBus.set(SessionBus.State.Idle, "Ready", SessionBus.Activity.Idle)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (resetStatus) {
+            current?.stop()
+            SessionBus.set(SessionBus.State.Idle, "Ready", SessionBus.Activity.Idle)
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
@@ -147,14 +160,30 @@ class VoiceSessionService : Service() {
         private const val CHANNEL_ID = "iris_session"
         private const val NOTIFICATION_ID = 42
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean {
             val intent = Intent(context, VoiceSessionService::class.java).setAction(ACTION_START)
-            ContextCompat.startForegroundService(context, intent)
+            return runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            }.getOrElse { err ->
+                SessionBus.set(
+                    SessionBus.State.Error,
+                    "Open IRIS to start the microphone (${err.javaClass.simpleName}).",
+                    SessionBus.Activity.Error,
+                )
+                false
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, VoiceSessionService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            val intent = Intent(context, VoiceSessionService::class.java)
+            runCatching {
+                context.startService(intent.setAction(ACTION_STOP))
+            }.onFailure {
+                // Safe fallback on Android 12+ when invoked while backgrounded (e.g. widget/tile)
+                runCatching { context.stopService(intent) }
+                SessionBus.set(SessionBus.State.Idle, "Ready", SessionBus.Activity.Idle)
+            }
         }
     }
 }

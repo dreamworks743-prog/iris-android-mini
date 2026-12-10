@@ -91,6 +91,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iris.mini.R
 import com.iris.mini.data.Prefs
+import com.iris.mini.presence.PresenceObserver
+import com.iris.mini.presence.Signals
 import com.iris.mini.tools.BatteryGuide
 import com.iris.mini.tools.Workspace
 import com.iris.mini.voice.LocalRouter
@@ -134,6 +136,9 @@ fun VoiceScreen() {
     var showSettings by remember { mutableStateOf(false) }
     var showPowers by remember { mutableStateOf(false) }
     var showAudit by remember { mutableStateOf(false) }
+    var showSelfCheck by remember { mutableStateOf(false) }
+    var showMemory by remember { mutableStateOf(false) }
+    var showPresence by remember { mutableStateOf(false) }
     var showCamera by remember { mutableStateOf(false) }
     var showScreenAsk by remember { mutableStateOf(false) }
     var showRoutines by remember { mutableStateOf(false) }
@@ -158,9 +163,27 @@ fun VoiceScreen() {
     val orbVoiceMuted by orbLiveVoice.muted.collectAsStateWithLifecycle()
     val orbVoiceAmplitude by orbLiveVoice.amplitude.collectAsStateWithLifecycle()
     val orbAiEmotionEvent by orbLiveVoice.aiEmotion.collectAsStateWithLifecycle()
+    val presenceObserving by PresenceObserver.observing.collectAsStateWithLifecycle()
+
+    fun startPresenceIfAllowed(): Boolean = PresenceObserver.start(context, scope) { nudgePrompt ->
+        if (prefs.hasCredentials() && SessionBus.state.value == SessionBus.State.Idle && !offlineBusy) {
+            orbLiveVoice.sendIdleChat(userMessage = nudgePrompt, currentOrbEmotion = orbEmotion)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (prefs.presenceEnabled && Signals.hasUsageAccess(context)) {
+            startPresenceIfAllowed()
+        }
+    }
 
     DisposableEffect(offlineVoice, orbLiveVoice) {
+        SessionBus.sendOrbPhoto = { jpeg, prompt ->
+            orbLiveVoice.sendPhoto(jpeg = jpeg, prompt = prompt, currentOrbEmotion = orbEmotion)
+        }
         onDispose {
+            SessionBus.sendOrbPhoto = null
+            PresenceObserver.stop()
             reactionJobHolder[0]?.cancel()
             orbLiveVoice.disconnect(clearBubble = true)
             offlineVoice.shutdown()
@@ -429,15 +452,14 @@ fun VoiceScreen() {
         },
     )
 
-    fun submitDraft() {
-        val cleaned = draft.trim()
+    fun submitTypedPrompt(rawText: String) {
+        val cleaned = rawText.trim()
         if (cleaned.isEmpty()) return
-        draft = ""
         val liveSend = SessionBus.sendText
         if (canSendText && liveSend != null) {
             liveSend(cleaned)
         } else if (prefs.hasCredentials()) {
-            // Always use Gemini Live 24kHz neural voice + all 30 real tools when configured (never robotic Android TTS)
+            // Always use Gemini Live 24kHz neural voice + all real tools when configured (never robotic Android TTS)
             SessionBus.append(SessionBus.Role.USER, cleaned)
             SessionBus.finishTurn()
             reactionJobHolder[0]?.cancel()
@@ -460,6 +482,13 @@ fun VoiceScreen() {
                 }
             }
         }
+    }
+
+    fun submitDraft() {
+        val cleaned = draft.trim()
+        if (cleaned.isEmpty()) return
+        draft = ""
+        submitTypedPrompt(cleaned)
     }
 
     Box(
@@ -507,6 +536,10 @@ fun VoiceScreen() {
                 state = state,
                 connectionHealth = connectionHealth,
                 hasRelayUrl = hasRelayUrl,
+                orbLiveActive = orbReaction is OrbReactionState.Speaking,
+                orbConnecting = orbReaction is OrbReactionState.Connecting,
+                presenceObserving = presenceObserving,
+                onOpenSelfCheck = { showSelfCheck = true },
                 onOpenSkills = { showPowers = true },
                 onOpenAudit = { showAudit = true },
                 onOpenSettings = { showSettings = true },
@@ -669,6 +702,9 @@ fun VoiceScreen() {
             onRequestPermission = { perm -> extraPermissionLauncher.launch(arrayOf(perm)) },
             onOpenPowers = { showPowers = true },
             onOpenAuditLog = { showAudit = true },
+            onOpenSelfCheck = { showSelfCheck = true },
+            onOpenMemory = { showMemory = true },
+            onOpenPresence = { showPresence = true },
             onDismiss = { showSettings = false },
             onSaved = { feedback ->
                 hasCredentials = prefs.hasCredentials()
@@ -694,6 +730,42 @@ fun VoiceScreen() {
         AuditLogSheet(onDismiss = { showAudit = false })
     }
 
+    if (showSelfCheck) {
+        SelfCheckSheet(
+            onDiagnose = { prompt ->
+                submitTypedPrompt(prompt)
+            },
+            onDismiss = { showSelfCheck = false },
+        )
+    }
+
+    if (showMemory) {
+        MemorySheet(
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showMemory = false },
+        )
+    }
+
+    if (showPresence) {
+        PresenceSheet(
+            prefs = prefs,
+            onTogglePresence = { wantOn ->
+                if (wantOn) {
+                    startPresenceIfAllowed()
+                } else {
+                    PresenceObserver.stop()
+                    false
+                }
+            },
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showPresence = false },
+        )
+    }
+
     if (showTranscript) {
         TranscriptSheet(
             liveMessages = messages,
@@ -705,14 +777,20 @@ fun VoiceScreen() {
     }
 
     if (showCamera) {
+        val visionReady = (running && canSendText) || hasCredentials
         CameraSheet(
-            sessionLive = running && canSendText,
+            sessionLive = visionReady,
             onPhotoReady = { jpeg, prompt ->
-                val sender = SessionBus.sendPhoto
-                if (sender != null && sender(jpeg, prompt)) {
+                val liveSender = SessionBus.sendPhoto
+                val sent = if (running && canSendText && liveSender != null) {
+                    liveSender(jpeg, prompt)
+                } else {
+                    orbLiveVoice.sendPhoto(jpeg = jpeg, prompt = prompt, currentOrbEmotion = orbEmotion)
+                }
+                if (sent) {
                     scope.launch { snackbarHostState.showSnackbar("Photo sent to IRIS.") }
                 } else {
-                    scope.launch { snackbarHostState.showSnackbar("Start a voice session first to send a photo.") }
+                    scope.launch { snackbarHostState.showSnackbar("Add a Gemini API key in Settings to ask with a photo.") }
                 }
             },
             onError = { err ->
@@ -723,8 +801,9 @@ fun VoiceScreen() {
     }
 
     if (showScreenAsk) {
+        val visionReady = (running && canSendText) || hasCredentials
         ScreenAskSheet(
-            sessionLive = running && canSendText,
+            sessionLive = visionReady,
             onMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             },
@@ -748,6 +827,9 @@ fun VoiceScreen() {
             onOpenPowers = { showPowers = true },
             onOpenRoutines = { showRoutines = true },
             onOpenScreenAsk = { showScreenAsk = true },
+            onOpenSelfCheck = { showSelfCheck = true },
+            onOpenMemory = { showMemory = true },
+            onOpenPresence = { showPresence = true },
             wakeWordActive = wakeWordActive,
             onToggleWakeWord = {
                 if (wakeWordActive) {
@@ -774,6 +856,10 @@ private fun IrisHeader(
     state: SessionBus.State,
     connectionHealth: SessionBus.ConnectionHealth,
     hasRelayUrl: Boolean,
+    orbLiveActive: Boolean,
+    orbConnecting: Boolean,
+    presenceObserving: Boolean,
+    onOpenSelfCheck: () -> Unit,
     onOpenSkills: () -> Unit,
     onOpenAudit: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -805,6 +891,9 @@ private fun IrisHeader(
                 state = state,
                 health = connectionHealth,
                 hasRelayUrl = hasRelayUrl,
+                orbLiveActive = orbLiveActive,
+                orbConnecting = orbConnecting,
+                presenceObserving = presenceObserving,
             )
         }
 
@@ -812,8 +901,26 @@ private fun IrisHeader(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .testTag("header_self_check_button")
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .background(IrisSurface.copy(alpha = 0.72f))
+                    .border(1.dp, IrisStroke, CircleShape)
+                    .clickable(onClick = onOpenSelfCheck)
+                    .padding(9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = IrisIcons.SelfCheck,
+                    contentDescription = "Self-Check",
+                    tint = IrisTurquoise,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
             HeaderPillButton(
                 label = "Skills",
                 onClick = onOpenSkills,
@@ -832,7 +939,7 @@ private fun IrisHeader(
                     .background(IrisSurface)
                     .border(1.dp, IrisStroke, RoundedCornerShape(50))
                     .clickable(onClick = onOpenSettings)
-                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -841,7 +948,7 @@ private fun IrisHeader(
                     tint = IrisGreen,
                     modifier = Modifier.size(15.dp),
                 )
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
                     text = stringResource(R.string.action_settings),
                     color = IrisText,
@@ -883,10 +990,13 @@ private fun ConnectionStatusLine(
     state: SessionBus.State,
     health: SessionBus.ConnectionHealth,
     hasRelayUrl: Boolean,
+    orbLiveActive: Boolean = false,
+    orbConnecting: Boolean = false,
+    presenceObserving: Boolean = false,
 ) {
     val (dotColor, label) = when {
-        state == SessionBus.State.Live -> IrisGreen to "CONNECTED"
-        state == SessionBus.State.Connecting || health is SessionBus.ConnectionHealth.Testing ->
+        state == SessionBus.State.Live || orbLiveActive -> IrisGreen to "CONNECTED"
+        state == SessionBus.State.Connecting || orbConnecting || health is SessionBus.ConnectionHealth.Testing ->
             IrisAmber to "CONNECTING"
         state == SessionBus.State.Error || health is SessionBus.ConnectionHealth.Failed ->
             IrisError to "DISCONNECTED"
@@ -913,6 +1023,16 @@ private fun ConnectionStatusLine(
             fontWeight = FontWeight.Medium,
             letterSpacing = 1.1.sp,
         )
+        if (presenceObserving) {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "· PRESENCE ON",
+                color = IrisGreen,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 0.9.sp,
+            )
+        }
     }
 }
 

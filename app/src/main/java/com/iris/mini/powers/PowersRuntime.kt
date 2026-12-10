@@ -5,6 +5,9 @@ import app.cash.quickjs.QuickJs
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,22 +32,29 @@ class PowersRuntime(private val context: Context) {
     /** What the sandbox exposes to JavaScript: one blocking HTTP call, nothing else. */
     class Bridge {
 
-        private val client = OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .build()
-
         fun fetch(url: String): String {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "IRIS-Android-Powers/1.0")
-                .build()
+            if (!isAllowedExternalUrl(url)) {
+                return "!Blocked URL: only public http and https URLs are allowed"
+            }
+            val request = try {
+                Request.Builder()
+                    .url(url.trim())
+                    .header("User-Agent", "IRIS-Android-Powers/1.0")
+                    .build()
+            } catch (t: Throwable) {
+                return "!Invalid URL"
+            }
 
             return try {
-                client.newCall(request).execute().use { response ->
+                sharedClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return "!HTTP ${response.code}"
-                    val body = response.body?.string() ?: return "!empty response"
-                    if (body.length > 400_000) body.substring(0, 400_000) else body
+                    val body = response.body ?: return "!empty response"
+                    val source = body.source()
+                    source.request(MAX_BODY_BYTES.toLong() + 1L)
+                    val bytes = source.buffer.clone().readByteArray(
+                        minOf(source.buffer.size, MAX_BODY_BYTES.toLong()),
+                    )
+                    String(bytes, Charsets.UTF_8)
                 }
             } catch (t: Throwable) {
                 "!${t.message ?: t.javaClass.simpleName}"
@@ -129,4 +139,87 @@ class PowersRuntime(private val context: Context) {
     private fun readSource(id: String): String? = runCatching {
         context.assets.open("powers/$id.js").bufferedReader().use { it.readText() }
     }.getOrNull()
+
+    companion object {
+        private const val MAX_BODY_BYTES = 400 * 1024
+
+        private val IPV4_REGEX = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+
+        private val sharedClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .addNetworkInterceptor { chain ->
+                    val hopUrl = chain.request().url.toString()
+                    if (!isAllowedExternalUrl(hopUrl)) {
+                        throw IOException("Blocked redirect to non-public host")
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+        }
+
+        /**
+         * Pure JVM-testable URL guard for sandboxed skills: requires http/https and rejects
+         * loopback, private LAN, link-local, metadata, and local-domain hosts.
+         */
+        internal fun isAllowedExternalUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return false
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.trim()?.lowercase(Locale.ROOT)?.removePrefix("[")?.removeSuffix("]")
+                ?: return false
+            if (host.isEmpty()) return false
+            if (host == "localhost" ||
+                host.endsWith(".localhost") ||
+                host.endsWith(".local") ||
+                host.endsWith(".internal")
+            ) {
+                return false
+            }
+
+            // IPv6 loopback / unspecified / unique-local / link-local checks
+            if (host.contains(':')) {
+                if (host == "::1" || host == "::" || host == "0:0:0:0:0:0:0:1" || host == "0:0:0:0:0:0:0:0") {
+                    return false
+                }
+                if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") ||
+                    host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")
+                ) {
+                    return false
+                }
+                if (host.startsWith("::ffff:")) {
+                    return !isPrivateIpv4(host.removePrefix("::ffff:"))
+                }
+                return true
+            }
+
+            if (isPrivateIpv4(host)) return false
+            // Require a valid public-looking hostname with a dot (rejects bare intranet hostnames)
+            return host.contains('.')
+        }
+
+        private fun isPrivateIpv4(host: String): Boolean {
+            val match = IPV4_REGEX.matchEntire(host) ?: return false
+            val a = match.groupValues[1].toIntOrNull() ?: return true
+            val b = match.groupValues[2].toIntOrNull() ?: return true
+            val c = match.groupValues[3].toIntOrNull() ?: return true
+            val d = match.groupValues[4].toIntOrNull() ?: return true
+            if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
+            return when {
+                a == 0 -> true
+                a == 10 -> true
+                a == 127 -> true
+                a == 169 && b == 254 -> true
+                a == 172 && b in 16..31 -> true
+                a == 192 && b == 168 -> true
+                a == 100 && b in 64..127 -> true
+                a >= 224 -> true
+                else -> false
+            }
+        }
+    }
 }

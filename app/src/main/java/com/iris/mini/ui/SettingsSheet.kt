@@ -60,6 +60,8 @@ import com.iris.mini.BuildConfig
 import com.iris.mini.data.CrashReporter
 import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
+import com.iris.mini.memory.MemoryStore
+import com.iris.mini.presence.Signals
 import com.iris.mini.tools.BatteryGuide
 import com.iris.mini.tools.Workspace
 import com.iris.mini.voice.GeminiLiveModels
@@ -107,6 +109,9 @@ fun SettingsSheet(
     onRequestPermission: (String) -> Unit,
     onOpenPowers: () -> Unit,
     onOpenAuditLog: () -> Unit,
+    onOpenSelfCheck: () -> Unit = {},
+    onOpenMemory: () -> Unit = {},
+    onOpenPresence: () -> Unit = {},
     onDismiss: () -> Unit,
     onSaved: (String) -> Unit,
 ) {
@@ -127,11 +132,14 @@ fun SettingsSheet(
     var crashCopyNote by remember { mutableStateOf<String?>(null) }
     var testState by remember { mutableStateOf<ConnectionTestUi>(ConnectionTestUi.Idle) }
     var memoryCount by remember { mutableIntStateOf(Memory.load(context).size) }
+    var structuredFactCount by remember { mutableIntStateOf(MemoryStore.all(context).size) }
+    var conflictCount by remember { mutableIntStateOf(MemoryStore.conflicts(context).size) }
 
     val contactsGranted = isPermissionGranted(context, Manifest.permission.READ_CONTACTS)
     val callsGranted = isPermissionGranted(context, Manifest.permission.CALL_PHONE)
     val calendarGranted = isPermissionGranted(context, Manifest.permission.READ_CALENDAR)
     val cameraGranted = isPermissionGranted(context, Manifest.permission.CAMERA)
+    val usageAccessGranted = remember(context) { Signals.hasUsageAccess(context) }
     val batteryAllowed = remember(context) { BatteryGuide.isIgnoringBatteryOptimizations(context) }
     val lastCrashTs = remember(context) { CrashReporter.lastCrashTimestamp(context) }
     val crashTimeFmt = remember { DateTimeFormatter.ofPattern("dd MMM, HH:mm", Locale.ENGLISH) }
@@ -721,6 +729,116 @@ fun SettingsSheet(
                             .testTag("settings_perm_camera"),
                     )
                 }
+                PermissionChip(
+                    label = if (usageAccessGranted) "Usage access (Presence)" else "Usage access (opt-in for Presence)",
+                    granted = usageAccessGranted,
+                    onClick = { Signals.openUsageAccessSettings(context) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_perm_usage_access"),
+                )
+            }
+
+            // Mind Upgrade v0.7.0 Sections: Self-Model, Structured Memory, Presence
+            SettingsSectionCard(title = "SELF-MODEL") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Self-Check & Bug Diagnosis",
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Read-only bundled source index, live diagnostics, and bug reports.",
+                            color = IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenSelfCheck()
+                        },
+                        modifier = Modifier.testTag("settings_open_self_check"),
+                    ) {
+                        Text("Open", color = IrisGreen, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
+            SettingsSectionCard(title = "MEMORY") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Structured Memory · $structuredFactCount ${if (structuredFactCount == 1) "fact" else "facts"}",
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (conflictCount > 0) {
+                                "$conflictCount ${if (conflictCount == 1) "conflict" else "conflicts"} waiting for your choice."
+                            } else {
+                                "Subject-grouped facts, pinning, contradiction review, and JSON export."
+                            },
+                            color = if (conflictCount > 0) IrisAmber else IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenMemory()
+                        },
+                        modifier = Modifier.testTag("settings_open_memory"),
+                    ) {
+                        Text("Inspect", color = IrisGreen, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
+            SettingsSectionCard(title = "PRESENCE") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                !prefs.presenceEnabled -> "Presence · Off"
+                                prefs.presenceAutoSpeak -> "Presence · Active + Auto-Speak"
+                                else -> "Presence · Dry-run (log only)"
+                            },
+                            color = IrisText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Private on-device focus nudges, quiet hours, and private-app exclusions.",
+                            color = IrisMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenPresence()
+                        },
+                        modifier = Modifier.testTag("settings_open_presence"),
+                    ) {
+                        Text("Configure", color = IrisGreen, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
             }
 
             // Memory & Tools Group
@@ -731,8 +849,9 @@ fun SettingsSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        val totalSaved = memoryCount + structuredFactCount
                         Text(
-                            text = "$memoryCount saved ${if (memoryCount == 1) "memory" else "memories"}",
+                            text = "$totalSaved saved ${if (totalSaved == 1) "memory" else "memories"}",
                             color = IrisText,
                             fontSize = 13.sp,
                         )
@@ -742,11 +861,14 @@ fun SettingsSheet(
                             fontSize = 11.sp,
                         )
                     }
-                    if (memoryCount > 0) {
+                    if (memoryCount > 0 || structuredFactCount > 0) {
                         TextButton(
                             onClick = {
                                 Memory.clear(context)
+                                MemoryStore.forgetAll(context)
                                 memoryCount = 0
+                                structuredFactCount = 0
+                                conflictCount = 0
                             },
                             modifier = Modifier.testTag("settings_clear_memory"),
                         ) {

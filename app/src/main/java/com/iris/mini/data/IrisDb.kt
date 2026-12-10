@@ -45,6 +45,7 @@ class IrisDb private constructor(context: Context) :
         db.execSQL("CREATE INDEX idx_audit_ts ON audit(ts)")
         createTranscriptTables(db)
         createRoutineTables(db)
+        createMindTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -54,6 +55,10 @@ class IrisDb private constructor(context: Context) :
         }
         if (oldVersion < 3) {
             createRoutineTables(db)
+        }
+        if (oldVersion < 4) {
+            createMindTables(db)
+            migrateLegacyMemoryToFacts(db)
         }
     }
 
@@ -125,9 +130,32 @@ class IrisDb private constructor(context: Context) :
         })
     }
 
+    /** Safe allowlisted row count used by Self-Model Diagnostics. */
+    fun count(table: String): Int {
+        if (table !in ALLOWED_TABLES) return 0
+        return runCatching {
+            readableDatabase.rawQuery("SELECT COUNT(*) FROM $table", null).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            }
+        }.getOrDefault(0)
+    }
+
     companion object {
         private const val NAME = "iris.db"
-        private const val VERSION = 3
+        private const val VERSION = 4
+
+        private val ALLOWED_TABLES = setOf(
+            "audit",
+            "memory",
+            "transcript",
+            "routine",
+            "routine_step",
+            "fact",
+            "fact_conflict",
+            "episode",
+            "relation",
+            "presence_event",
+        )
 
         @Volatile
         private var instance: IrisDb? = null
@@ -136,5 +164,93 @@ class IrisDb private constructor(context: Context) :
             instance ?: synchronized(this) {
                 instance ?: IrisDb(context).also { instance = it }
             }
+
+        internal fun createMindTables(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS fact (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.7,
+                    source TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_used_at INTEGER
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_fact_sp ON fact(subject, predicate)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS fact_conflict (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    old_object TEXT NOT NULL,
+                    new_object TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    resolved INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS episode (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    tags TEXT
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_episode_ts ON episode(ts)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS relation (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person TEXT NOT NULL UNIQUE,
+                    role TEXT,
+                    notes TEXT,
+                    sentiment INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS presence_event (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    package_name TEXT,
+                    category TEXT,
+                    score REAL,
+                    text TEXT
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_presence_event_ts ON presence_event(ts)")
+        }
+
+        internal fun migrateLegacyMemoryToFacts(db: SQLiteDatabase) {
+            // Distinct predicate ('note_' || id) preserves every legacy row under UNIQUE(subject, predicate)
+            // without dropping the legacy memory table.
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO fact (
+                    subject, predicate, object, confidence, source, pinned, created_at, updated_at
+                )
+                SELECT 'user', 'note_' || id, text, 0.8, 'imported', 0, created_at, created_at
+                FROM memory
+                """.trimIndent()
+            )
+        }
     }
 }

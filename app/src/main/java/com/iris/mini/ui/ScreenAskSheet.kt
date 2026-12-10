@@ -96,7 +96,7 @@ fun ScreenAskSheet(
             )
             if (!sessionLive) {
                 Text(
-                    text = "Start a voice session first so IRIS can look at your screen and answer aloud.",
+                    text = "Add a Gemini API key in Settings so IRIS can look at your screen and answer aloud.",
                     color = IrisAmber,
                     fontSize = 12.sp,
                 )
@@ -119,7 +119,7 @@ fun ScreenAskSheet(
             Button(
                 onClick = {
                     if (!sessionLive) {
-                        onMessage("Error: start a session first.")
+                        onMessage("Add a Gemini API key in Settings first.")
                         return@Button
                     }
                     val activity = context as? Activity

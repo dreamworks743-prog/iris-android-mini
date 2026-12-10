@@ -109,6 +109,52 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_TRANSCRIPT_RETENTION_DAYS, DEFAULT_TRANSCRIPT_RETENTION_DAYS).coerceAtLeast(0)
         set(value) = sp.edit().putInt(KEY_TRANSCRIPT_RETENTION_DAYS, value.coerceAtLeast(0)).apply()
 
+    // ---- Feature B: Presence (privacy default: strictly OFF) ----
+
+    var presenceEnabled: Boolean
+        get() = sp.getBoolean(KEY_PRESENCE_ENABLED, false)
+        set(value) = sp.edit().putBoolean(KEY_PRESENCE_ENABLED, value).apply()
+
+    var presenceAutoSpeak: Boolean
+        get() = sp.getBoolean(KEY_PRESENCE_AUTO_SPEAK, false)
+        set(value) = sp.edit().putBoolean(KEY_PRESENCE_AUTO_SPEAK, value).apply()
+
+    var presenceQuietStart: Int
+        get() = sp.getInt(KEY_PRESENCE_QUIET_START, 23).coerceIn(0, 23)
+        set(value) = sp.edit().putInt(KEY_PRESENCE_QUIET_START, value.coerceIn(0, 23)).apply()
+
+    var presenceQuietEnd: Int
+        get() = sp.getInt(KEY_PRESENCE_QUIET_END, 7).coerceIn(0, 23)
+        set(value) = sp.edit().putInt(KEY_PRESENCE_QUIET_END, value.coerceIn(0, 23)).apply()
+
+    var presenceMaxPerHour: Int
+        get() = sp.getInt(KEY_PRESENCE_MAX_PER_HOUR, 2).coerceIn(1, 6)
+        set(value) = sp.edit().putInt(KEY_PRESENCE_MAX_PER_HOUR, value.coerceIn(1, 6)).apply()
+
+    var presencePrivateApps: String
+        get() = sp.getString(KEY_PRESENCE_PRIVATE_APPS, "") ?: ""
+        set(value) = sp.edit().putString(KEY_PRESENCE_PRIVATE_APPS, value.trim()).apply()
+
+    var categoryMap: String
+        get() = sp.getString(KEY_CATEGORY_MAP, "") ?: ""
+        set(value) = sp.edit().putString(KEY_CATEGORY_MAP, value.trim()).apply()
+
+    var presenceLastNudgeAt: Long
+        get() = sp.getLong(KEY_PRESENCE_LAST_NUDGE_AT, 0L).coerceAtLeast(0L)
+        set(value) = sp.edit().putLong(KEY_PRESENCE_LAST_NUDGE_AT, value.coerceAtLeast(0L)).apply()
+
+    var presenceNudgesToday: Int
+        get() = sp.getInt(KEY_PRESENCE_NUDGES_TODAY, 0).coerceAtLeast(0)
+        set(value) = sp.edit().putInt(KEY_PRESENCE_NUDGES_TODAY, value.coerceAtLeast(0)).apply()
+
+    var presenceNudgesDay: String
+        get() = sp.getString(KEY_PRESENCE_NUDGES_DAY, "") ?: ""
+        set(value) = sp.edit().putString(KEY_PRESENCE_NUDGES_DAY, value).apply()
+
+    var presenceSnoozedDay: String
+        get() = sp.getString(KEY_PRESENCE_SNOOZED_DAY, "") ?: ""
+        set(value) = sp.edit().putString(KEY_PRESENCE_SNOOZED_DAY, value).apply()
+
     fun hasCredentials(): Boolean = apiKey.isNotBlank() || serverUrl.isNotBlank()
 
     companion object {
@@ -129,6 +175,17 @@ class Prefs(context: Context) {
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_WORD_CHARGING_ONLY = "wake_word_charging_only"
         private const val KEY_TRANSCRIPT_RETENTION_DAYS = "transcript_retention_days"
+        private const val KEY_PRESENCE_ENABLED = "presence_enabled"
+        private const val KEY_PRESENCE_AUTO_SPEAK = "presence_auto_speak"
+        private const val KEY_PRESENCE_QUIET_START = "presence_quiet_start"
+        private const val KEY_PRESENCE_QUIET_END = "presence_quiet_end"
+        private const val KEY_PRESENCE_MAX_PER_HOUR = "presence_max_per_hour"
+        private const val KEY_PRESENCE_PRIVATE_APPS = "presence_private_apps"
+        private const val KEY_CATEGORY_MAP = "category_map"
+        private const val KEY_PRESENCE_LAST_NUDGE_AT = "presence_last_nudge_at"
+        private const val KEY_PRESENCE_NUDGES_TODAY = "presence_nudges_today"
+        private const val KEY_PRESENCE_NUDGES_DAY = "presence_nudges_day"
+        private const val KEY_PRESENCE_SNOOZED_DAY = "presence_snoozed_day"
 
         private const val LEGACY_UNSUPPORTED_MODEL = "gemini-3.8-live"
         private const val LEGACY_UNSUPPORTED_VOICE = "Lyra"

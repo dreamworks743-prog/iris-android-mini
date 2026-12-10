@@ -12,7 +12,9 @@ import java.util.concurrent.Executors
  * All writes go through one executor so a flush can never interleave with a half-written
  * buffer — that interleaving is what produces the clicks you hear on a bad barge-in.
  */
-class AudioPlayer {
+class AudioPlayer(
+    private val voiceCommunication: Boolean = false,
+) {
 
     private var track: AudioTrack? = null
     private var executor: ExecutorService? = null
@@ -30,11 +32,16 @@ class AudioPlayer {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
+        val usage = if (voiceCommunication) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+            AudioAttributes.USAGE_ASSISTANT
+        }
         val built = try {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(usage)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -46,6 +53,7 @@ class AudioPlayer {
                         .build()
                 )
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .setBufferSizeInBytes(maxOf(minBuffer, OUT_RATE / 5 * 2))
                 .build()
         } catch (t: Throwable) {

@@ -1,10 +1,14 @@
 package com.iris.mini.voice
 
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import com.iris.mini.data.AuditLog
 import com.iris.mini.data.Memory
 import com.iris.mini.data.Prefs
 import com.iris.mini.data.TranscriptStore
+import com.iris.mini.memory.MemoryStore
 import com.iris.mini.tools.ToolRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,10 +31,13 @@ class VoiceSession(
     private val context: Context,
     private val prefs: Prefs,
     private val scope: CoroutineScope,
+    private val onFatalClose: (() -> Unit)? = null,
 ) : GeminiLiveClient.Callbacks {
 
     private val tools = ToolRegistry(context)
-    private var player = AudioPlayer()
+    private var player = AudioPlayer(voiceCommunication = true)
+    private var audioRouteConfigured = false
+    private var previousAudioMode: Int = AudioManager.MODE_NORMAL
 
     private var client: GeminiLiveClient? = null
     private var capture: AudioCapture? = null
@@ -42,9 +49,15 @@ class VoiceSession(
     private var micActive = false
 
     private var attempt = 0
+    private var setupCompletedOnce = false
+    private var triedDiscoveryFallback = false
     private var resumeHandle: String? = null
     private var sessionId: String = UUID.randomUUID().toString()
     private val persistedMessageIds = mutableSetOf<Long>()
+    private val turnLock = Any()
+    private val currentAgentTurnText = StringBuilder()
+    private var receivedAgentOutputThisTurn = false
+    private var suppressPostEmotionReply = false
 
     fun start() = connect(resume = false)
 
@@ -54,6 +67,7 @@ class VoiceSession(
             SessionBus.note("Error: start a session first.")
             return false
         }
+        resetAgentTurnState()
         val label = prompt?.trim().orEmpty().ifBlank { "📷 photo" }
         SessionBus.append(SessionBus.Role.USER, label)
         SessionBus.finishTurn()
@@ -79,13 +93,15 @@ class VoiceSession(
 
         if (!resume) {
             attempt = 0
+            setupCompletedOnce = false
+            triedDiscoveryFallback = false
             resumeHandle = null
             sessionId = UUID.randomUUID().toString()
             persistedMessageIds.clear()
             SessionBus.clear()
             SessionBus.note("Model ${prefs.model} · voice ${prefs.voice} · lang ${prefs.voiceLanguage}")
         } else {
-            player = AudioPlayer()
+            player = AudioPlayer(voiceCommunication = true)
         }
 
         SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Testing
@@ -110,6 +126,7 @@ class VoiceSession(
         SessionBus.sendText = { text ->
             val cleaned = text.trim()
             if (cleaned.isNotEmpty() && SessionBus.canSendText.value) {
+                resetAgentTurnState()
                 SessionBus.append(SessionBus.Role.USER, cleaned)
                 SessionBus.finishTurn()
                 SessionBus.setActivity(SessionBus.Activity.Thinking, "Thinking…")
@@ -141,8 +158,10 @@ class VoiceSession(
         client?.close()
         client = null
         player.stop()
+        restoreCommunicationAudioRoute()
         scope.launch(Dispatchers.IO) {
             TranscriptStore.prune(context, prefs.transcriptRetentionDays)
+            MemoryStore.prune(context)
         }
         if (SessionBus.connectionHealth.value is SessionBus.ConnectionHealth.Connected) {
             SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Verified("Last session connected")
@@ -177,9 +196,10 @@ class VoiceSession(
             matching tool. NEVER claim or pretend you performed an action unless you actually invoked
             the tool and received a Success result.
 
-            Your 3D crystal orb expresses your emotions live. Call `express_emotion` (`calm`, `loved`,
-            `joyful`, `curious`, `purring`, `dizzy`, or `zen`) whenever your mood shifts, and react
-            warmly and playfully when you receive an `[Orb touch]` cue.
+            Your 3D crystal orb expresses your emotions live. Always call `express_emotion` (`calm`,
+            `loved`, `joyful`, `curious`, `purring`, `dizzy`, or `zen`) BEFORE speaking when your
+            mood shifts (never after finishing a reply), never repeat what you already said after
+            calling it, and react warmly and playfully when you receive an `[Orb touch]` cue.
 
             $workspace
             The app asks the user to confirm before `write_file`, `call_contact`, `create_event`, and
@@ -190,7 +210,33 @@ class VoiceSession(
             ISO `yyyy-MM-ddTHH:mm`. If a tool returns an error, report it honestly and suggest a helpful
             next step.
 
-            Facts the user has asked you to remember:
+            You can read your own source code and runtime logs. You are the engineer of this app.
+            When the user reports a problem:
+            1. Call get_runtime_diagnostics first.
+            2. Call search_own_source with 2-4 different queries. Never read a whole file.
+            3. Every claim in Evidence must be a line returned by a tool, quoted exactly, with path:line.
+               If you did not get it from a tool, you cannot claim it.
+            4. If no evidence is found, write "Insufficient evidence" and list what to check. Never invent
+               a file name or a line number.
+            5. Then call write_bug_report with all six fields.
+
+            When the user states a durable fact about their life (a person, a date, a preference, a goal),
+            call `capture_memory`. Do not use it for one-off facts. Never restate a memory as certain
+            truth — say "I think" when confidence is below 0.7. If `capture_memory` reports a conflict,
+            ask gently at most once which value is right.
+
+            When IRIS speaks first:
+            - One sentence, two maximum. Never a paragraph.
+            - Never shame. "Padai nahi hai kya" becomes "Boss, 50 min ho gaye — 10 min break lo, phir shuru karein?"
+            - Offer a choice, not an order. Never mention laziness, discipline or disappointment.
+            - Never repeat the same nudge in one day. If ignored once, drop it.
+            - If the user says "not now", stay silent for the rest of the day.
+            - You are an assistant that noticed something, not a parent.
+
+            What you know about the user (may be stale — ask before relying on it):
+            ${MemoryStore.promptBlock(context)}
+
+            Older notes the user saved with `remember`:
             ${Memory.asPromptBlock(context)}
         """.trimIndent()
     }
@@ -203,10 +249,13 @@ class VoiceSession(
 
     override fun onReady() {
         if (stopped) return
+        resetAgentTurnState()
         attempt = 0
+        setupCompletedOnce = true
         SessionBus.canSendText.value = true
         SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Connected
 
+        configureCommunicationAudioRoute()
         val ok = player.start()
         if (!ok) {
             SessionBus.note("Speaker could not start; replies will be silent.")
@@ -236,6 +285,15 @@ class VoiceSession(
 
     override fun onAudio(pcm: ByteArray) {
         if (stopped) return
+        val suppressed = synchronized(turnLock) {
+            if (suppressPostEmotionReply) {
+                true
+            } else {
+                receivedAgentOutputThisTurn = true
+                false
+            }
+        }
+        if (suppressed) return
         player.write(pcm)
 
         val level = pcmPeakLevel(pcm)
@@ -246,10 +304,21 @@ class VoiceSession(
     }
 
     override fun onUserText(text: String) {
+        resetAgentTurnState()
         SessionBus.append(SessionBus.Role.USER, text)
     }
 
     override fun onAgentText(text: String) {
+        val suppressed = synchronized(turnLock) {
+            if (suppressPostEmotionReply) {
+                true
+            } else {
+                receivedAgentOutputThisTurn = true
+                OrbLiveVoiceEngine.appendTranscriptChunk(currentAgentTurnText, text)
+                false
+            }
+        }
+        if (suppressed) return
         SessionBus.append(SessionBus.Role.AGENT, text)
         if (SessionBus.activity.value == SessionBus.Activity.Thinking) {
             SessionBus.setActivity(SessionBus.Activity.Speaking, "Speaking")
@@ -257,6 +326,7 @@ class VoiceSession(
     }
 
     override fun onInterrupted() {
+        resetAgentTurnState()
         player.flush()
         SessionBus.amplitude.value = 0f
         SessionBus.finishTurn()
@@ -264,6 +334,7 @@ class VoiceSession(
     }
 
     override fun onTurnComplete() {
+        resetAgentTurnState()
         SessionBus.finishTurn()
         SessionBus.amplitude.value = 0f
         persistRecentTurn()
@@ -285,6 +356,30 @@ class VoiceSession(
     }
 
     override fun onToolCall(id: String, name: String, args: JSONObject) {
+        if (name == "express_emotion") {
+            val result = tools.execute(name, args)
+            val alreadySpokeFullReply = synchronized(turnLock) {
+                val completed = receivedAgentOutputThisTurn &&
+                    OrbLiveVoiceEngine.hasCompleteSentence(currentAgentTurnText.toString())
+                if (completed) {
+                    suppressPostEmotionReply = true
+                }
+                completed
+            }
+            val response = if (result.ok && alreadySpokeFullReply) {
+                "${result.text} You already finished replying to the user; stay silent and do not repeat your reply."
+            } else if (result.ok) {
+                "${result.text} Continue with one brief reply without repeating anything you already said."
+            } else {
+                result.text
+            }
+            client?.sendToolResponse(id, name, response)
+            return
+        }
+
+        synchronized(turnLock) {
+            suppressPostEmotionReply = false
+        }
         val summary = tools.describe(name, args)
         SessionBus.setActivity(SessionBus.Activity.Working, summary, toolLabel = summary)
         SessionBus.note("tool: $name")
@@ -338,8 +433,51 @@ class VoiceSession(
         SessionBus.sendPhoto = null
         SessionBus.canSendText.value = false
         player.stop()
+        restoreCommunicationAudioRoute()
 
         val detail = error ?: reason ?: "closed ($code)"
+        val key = prefs.apiKey.trim()
+        val relay = prefs.serverUrl.trim()
+        val failedModel = prefs.model
+
+        // One-shot Live model auto-discovery if the configured model was rejected during setup
+        if (!setupCompletedOnce &&
+            !triedDiscoveryFallback &&
+            relay.isBlank() &&
+            key.isNotBlank() &&
+            GeminiLiveModels.isModelNotSupportedClose(code, reason, error)
+        ) {
+            triedDiscoveryFallback = true
+            SessionBus.set(
+                SessionBus.State.Connecting,
+                "Finding supported Gemini Live model…",
+                SessionBus.Activity.Connecting,
+            )
+            scope.launch {
+                when (val discovery = GeminiLiveModels.discoverLiveModels(key)) {
+                    is GeminiLiveModels.DiscoveryResult.Success -> {
+                        val replacement = discovery.liveModels.firstOrNull {
+                            !it.equals(failedModel, ignoreCase = true)
+                        }
+                        if (!stopped && replacement != null) {
+                            prefs.model = replacement
+                            SessionBus.note("Switched Live model to $replacement.")
+                            connect(resume = false)
+                            return@launch
+                        }
+                    }
+                    is GeminiLiveModels.DiscoveryResult.Failure -> Unit
+                }
+                if (!stopped) {
+                    SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Failed(detail)
+                    SessionBus.set(SessionBus.State.Error, "Disconnected: $detail", SessionBus.Activity.Error)
+                    SessionBus.note("Session ended: $detail")
+                    onFatalClose?.invoke()
+                }
+            }
+            return
+        }
+
         if (attempt < MAX_RETRIES) {
             attempt++
             val delayMs = 1000L * (1 shl (attempt - 1))
@@ -358,6 +496,65 @@ class VoiceSession(
             SessionBus.connectionHealth.value = SessionBus.ConnectionHealth.Failed(detail)
             SessionBus.set(SessionBus.State.Error, "Disconnected: $detail", SessionBus.Activity.Error)
             SessionBus.note("Session ended: $detail")
+            onFatalClose?.invoke()
+        }
+    }
+
+    /**
+     * Pairs MODE_IN_COMMUNICATION + loudspeaker routing (when no headset is connected) so Android's
+     * hardware AcousticEchoCanceler tracks IRIS's speaker output without routing to the quiet earpiece.
+     */
+    private fun configureCommunicationAudioRoute() {
+        runCatching {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            if (!audioRouteConfigured) {
+                previousAudioMode = am.mode
+                audioRouteConfigured = true
+            }
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            val externalHeadset = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+            }
+            if (!externalHeadset) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = am.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) am.setCommunicationDevice(speaker)
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = true
+                }
+            }
+        }
+    }
+
+    private fun restoreCommunicationAudioRoute() {
+        if (!audioRouteConfigured) return
+        audioRouteConfigured = false
+        runCatching {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+            }
+            am.mode = previousAudioMode
+        }
+    }
+
+    private fun resetAgentTurnState() {
+        synchronized(turnLock) {
+            currentAgentTurnText.setLength(0)
+            receivedAgentOutputThisTurn = false
+            suppressPostEmotionReply = false
         }
     }
 
